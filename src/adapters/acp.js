@@ -11,6 +11,11 @@ import { VERSION } from '../version.js';
 
 const LIMIT = 8 * 1024 * 1024;
 const SESSION_ACTION_MS = 1500;
+// After its input closes, AgentLink may spend 1 s on history cleanup and 5 s waiting for the
+// bridge, then stops the bridge itself and releases its lease. Outlast that after a clean call.
+const EXIT_GRACE_MS = 10_000;
+const FAILED_EXIT_GRACE_MS = 2000;
+const DEADLINE_MARGIN_MS = 1000;
 const HISTORY_KEY = 'agentlink.dev/session-history';
 const HISTORY_STRATEGIES = new Set(['ephemeral', 'archive-on-close', 'provider-managed']);
 const fault = (message, code = 'PROVIDER_PROTOCOL', kind = 'other') => Object.assign(new Error(message), { code, kind });
@@ -49,6 +54,23 @@ export async function listProfiles(launch = {}) {
   });
 }
 
+// Older AgentLink versions have no status command. A missing probe means unknown login.
+export async function profileLogin(account, launch = {}) {
+  const name = agentLinkProfile(account);
+  const env = cleanEnv(null, { source: launch.env || process.env });
+  try {
+    const bin = launch.bin || agentLinkBinary(env);
+    const result = await runProcess(bin, ['status', name, '--json'], { env, timeoutMs: 8000, maxOutputBytes: 16384 });
+    const row = JSON.parse(result.stdout);
+    if (row.name !== name || ![0, 1].includes(result.code)) return 'unknown';
+    if (result.code === 0 && row.auth === 'credentials-present' && row.provider === 'antigravity' && row.source === 'antigravity-models') {
+      return 'access-verified';
+    }
+    if (['login-required', 'credentials-present'].includes(row.auth)) return row.auth;
+  } catch { /* A failed status check is not evidence that login failed. */ }
+  return 'unknown';
+}
+
 // Optional ACP end-turn usage is still experimental. Fresh sessions avoid the
 // deployed turn-vs-session ambiguity. Context-window `used` is never spending.
 // Accept inclusive or additive cache counts only when the reported total agrees.
@@ -73,7 +95,7 @@ function boundedAction(start) {
   });
 }
 
-function connect(bin, profile, { cwd, env, signal, providerHistory, onUpdate }) {
+function connect(bin, profile, { cwd, env, signal, providerHistory, onUpdate, exitGraceMs = EXIT_GRACE_MS, remainingMs }) {
   const child = spawn(bin.file, [...bin.prefix, 'acp', profile], {
     cwd, env, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -145,7 +167,7 @@ function connect(bin, profile, { cwd, env, signal, providerHistory, onUpdate }) 
         return;
       }
       const auth = message.error.code === -32000;
-      p.reject(fault(auth ? 'ACP authentication is required. Sign in using the agent vendor login flow, then check the AgentLink profile.'
+      p.reject(fault(auth ? `ACP authentication is required for ${profile}. Run agentlink login ${profile} in a terminal. Check with agentlink status ${profile}.`
         : `ACP request failed: ${String(message.error.message || 'unknown error').slice(0, 500)}`, 'CLI_FAILURE', auth ? 'auth' : 'other'));
     } else if (!record(message.result)) p.reject(fault('ACP response result must be an object.'));
     else {
@@ -216,9 +238,19 @@ function connect(bin, profile, { cwd, env, signal, providerHistory, onUpdate }) 
       }
       if (!closed) {
         child.stdin.end();
-        // Leave time for AgentLink's own bridge cleanup and lease release.
-        const timer = setTimeout(() => killTree(child), 2000);
-        try { await exit; } finally { clearTimeout(timer); }
+        // Leave time for AgentLink's own bridge cleanup and lease release. A stopped, timed-out
+        // or misbehaving call is reaped sooner: its bridge may still be working.
+        const ended = Date.now(), reap = () => killTree(child);
+        // A finished reply is worth more than a tidy exit: return it before the caller's deadline.
+        // A stop can also land while the session was being closed, after the abort listener left.
+        const cut = failure || signal.aborted, left = cut ? NaN : remainingMs?.();
+        const grace = cut ? FAILED_EXIT_GRACE_MS : Number.isFinite(left) ? Math.max(0, Math.min(exitGraceMs, left - DEADLINE_MARGIN_MS)) : exitGraceMs;
+        let timer = setTimeout(reap, grace);
+        // A stop or time limit that arrives during the longer wait falls back to the short one,
+        // and never extends a wait that was already shorter.
+        const hurry = () => { clearTimeout(timer); timer = setTimeout(reap, Math.max(0, ended + Math.min(grace, FAILED_EXIT_GRACE_MS) - Date.now())); };
+        signal.addEventListener('abort', hurry, { once: true });
+        try { await exit; } finally { clearTimeout(timer); signal.removeEventListener('abort', hurry); }
       }
       return history;
     },
@@ -246,7 +278,7 @@ async function selectOption(connection, session, value, { category, ids, what })
   if (configOption(session, category, ids)?.currentValue !== value) throw fault(`The ACP agent did not confirm the selected ${what}.`, 'ACP_UNSUPPORTED');
 }
 
-async function withProfile(prompt, previousSession, opts, { bin, env: suppliedEnv }, inspect) {
+async function withProfile(prompt, previousSession, opts, { bin, env: suppliedEnv, exitGraceMs }, inspect) {
   const profile = agentLinkProfile(opts.account);
   const providerHistory = opts.providerHistory ?? 'prefer-ephemeral';
   if (!opts.allowLimitedIsolation) throw fault('ACP profiles control their own permissions and customization. Accept limited isolation before using this profile.', 'ISOLATION_REQUIRED', 'policy');
@@ -259,23 +291,37 @@ async function withProfile(prompt, previousSession, opts, { bin, env: suppliedEn
   const launch = bin || agentLinkBinary(env);
   const call = registerCall(opts.tag);
   const timeout = new AbortController();
-  const timer = setTimeout(() => timeout.abort(fault('ACP call timed out.', 'TIMEOUT', 'timeout')), opts.timeoutMs ?? 300_000);
+  const timeoutMs = opts.timeoutMs ?? 300_000;
+  const timer = setTimeout(() => timeout.abort(fault('ACP call timed out.', 'TIMEOUT', 'timeout')), timeoutMs);
   const signal = AbortSignal.any([call.signal, timeout.signal, ...(opts.signal ? [opts.signal] : [])]);
   const started = Date.now();
   let text = '', cost = null, endUsage, activePrompt = false;
-  let connection;
+  let connection, stage = 'waiting', firstOutput, lastOutput = started, responseBytes = 0, updates = 0;
+  const progress = () => ({ stage, timeoutMs, elapsedMs: Date.now() - started, responseBytes,
+    ...(firstOutput == null ? {} : { firstOutputMs: firstOutput - started, idleMs: Date.now() - lastOutput }) });
+  const observed = (next) => {
+    lastOutput = Date.now(); firstOutput ??= lastOutput;
+    if (next !== stage) {
+      stage = next;
+      if (updates++ < 64) opts.onProgress?.(progress());
+    }
+  };
   try {
     if (signal.aborted) throw signal.reason;
-    connection = connect(launch, profile, { cwd, env, signal, providerHistory, onUpdate: (update) => {
+    connection = connect(launch, profile, { cwd, env, signal, providerHistory, exitGraceMs, remainingMs: typeof opts.remainingMs === 'function' ? opts.remainingMs : undefined, onUpdate: (update) => {
       if (!activePrompt) return;
       if (update.sessionUpdate === 'agent_message_chunk') {
         if (update.content?.type !== 'text' || typeof update.content.text !== 'string') throw fault('ACP review replies must contain text.');
         text += update.content.text;
-      } else if (update.sessionUpdate === 'usage_update' && update.cost?.currency === 'USD' && Number.isFinite(update.cost.amount) && update.cost.amount >= 0) cost = update.cost.amount;
+        responseBytes += Buffer.byteLength(update.content.text);
+        if (update.content.text) observed('reply');
+      } else if (update.sessionUpdate === 'agent_thought_chunk') observed('reasoning');
+      else if (update.sessionUpdate === 'usage_update' && update.cost?.currency === 'USD' && Number.isFinite(update.cost.amount) && update.cost.amount >= 0) cost = update.cost.amount;
     } });
     const init = await connection.request('initialize', { protocolVersion: 1,
       clientCapabilities: providerHistory === 'provider-default' ? {} : { _meta: { [HISTORY_KEY]: { version: 1 } } }, clientInfo: { name: 'roundtable', version: VERSION } });
     if (init.protocolVersion !== 1) throw fault('This Roundtable client requires ACP v1; the agent negotiated an incompatible protocol.', 'ACP_UNSUPPORTED');
+    observed('started');
     const session = await connection.newSession();
     const hasModel = advertised(session, MODEL).some((o) => o.value === opts.model);
     if (opts.model && (!inspect || hasModel)) await selectOption(connection, session, opts.model, MODEL);
@@ -302,11 +348,11 @@ async function withProfile(prompt, previousSession, opts, { bin, env: suppliedEn
     const historyOutcome = await connection.close();
     connection.check();
     const ms = Date.now() - started;
-    return { text, usage: promptUsage(endUsage, cost, ms), cost, ms, sessionId: session.sessionId, usedTools: false, progress: { providerHistory: historyOutcome } };
+    return { text, usage: promptUsage(endUsage, cost, ms), cost, ms, sessionId: session.sessionId, usedTools: false, progress: { ...progress(), stage: 'completed', outcome: 'completed', providerHistory: historyOutcome } };
   } catch (e) {
     const providerHistory = await connection?.close();
     const ms = Date.now() - started;
-    throw Object.assign(e, { usage: promptUsage(endUsage, cost, ms), cost, ms, ...(providerHistory ? { progress: { providerHistory } } : {}) });
+    throw Object.assign(e, { usage: promptUsage(endUsage, cost, ms), cost, ms, progress: { ...progress(), outcome: e.code === 'TIMEOUT' ? 'timeout' : e.code === 'KILLED' ? 'cancelled' : 'provider-error', ...(providerHistory ? { providerHistory } : {}) } });
   } finally {
     clearTimeout(timer);
     try { await connection?.close(); } finally { call.release(); }

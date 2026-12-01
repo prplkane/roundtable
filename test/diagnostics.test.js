@@ -8,7 +8,7 @@ import { createBrowserDiagnostics, requestAction } from '../src/ui/diagnostics.j
 
 test('diagnostics retain actionable categories and source lines without private text or arbitrary fields', () => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'rt-diagnostics-'));
-  const log = createDiagnostics(root, { mode: 'demo', version: '0.3.0' });
+  const log = createDiagnostics(root, { mode: 'demo', version: '0.3.0-fix.abcdef0' });
   const error = Object.assign(new Error('PRIVATE-MARKER in a provider reply'), { code: 'ENOSPC',
     stack: 'Error: PRIVATE-MARKER\n at privateName (file:///home/user/project/src/server.js:25:7)\n at privateFn (/secret/private.js:2:3)' });
   const entry = log.write({ code: 'provider-failed', action: 'events', vendor: 'claude', kind: 'auth',
@@ -19,16 +19,23 @@ test('diagnostics retain actionable categories and source lines without private 
   const raw = readFileSync(path.join(root, '_diagnostics', 'events.jsonl'), 'utf8');
   assert.doesNotMatch(raw, /PRIVATE-MARKER|privateName|privateFn|\/home\/|\/secret\/|authorization|model|account|slug/);
   const event = log.read().entries[0];
+  assert.equal(event.version, '0.3.0-fix.abcdef0');
   assert.equal(event.id, entry.id);
   assert.equal(event.systemCode, 'ENOSPC');
   assert.deepEqual(event.frames, [{ file: 'server.js', line: 25, column: 7 }]);
   assert.equal(event.vendor, 'claude');
+  log.write({ code: 'call-cancelled', action: 'events', vendor: 'acp', cancelReason: 'interrupted', progress: { boardGapMs: 180_000 } });
+  const acp = log.read().entries.at(-1);
+  assert.equal(acp.vendor, 'acp');
+  assert.equal(acp.cancelReason, 'interrupted');
+  assert.equal(acp.progress.boardGapMs, 180_000);
   assert.deepEqual(event.progress, { elapsedMs: 300000, eventCount: 3, stage: 'reasoning', outcome: 'timeout' });
   assert.equal(diagnosticAction('/api/debates/private-title/export'), 'export');
   assert.equal(diagnosticAction('/api/debates/private-title/state'), 'state');
   assert.equal(diagnosticAction('/api/preview'), 'preview');
   // Download re-projects even a locally modified file instead of returning its raw contents.
-  writeFileSync(path.join(root, '_diagnostics', 'events.jsonl'), JSON.stringify({ ...event, extra: 'PRIVATE-MARKER', vendor: 'PRIVATE-MARKER' }) + '\n');
+  writeFileSync(path.join(root, '_diagnostics', 'events.jsonl'), JSON.stringify({ ...event, extra: 'PRIVATE-MARKER', vendor: 'PRIVATE-MARKER', version: '0.3.0-PRIVATE-MARKER' }) + '\n');
+  assert.equal(log.read().entries[0].version, 'unknown');
   assert.doesNotMatch(JSON.stringify(log.read()), /PRIVATE-MARKER/);
 });
 

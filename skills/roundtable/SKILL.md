@@ -34,7 +34,8 @@ one-time `roundtable setup --client codex` (or `claude` / `agy`) step.
    person wants a specific model or reasoning level. Show its display name and send its advertised ID. Use `acp@PROFILE` for a profile cap.
    Follow the guide's provider consent requirements; connecting an assistant does not grant
    permission to use that assistant as a review provider.
-3. Validate with `roundtable_check`, inspect its errors and projected calls, then start only
+3. Report each new login alert immediately, including its terminal command. Keep monitoring the healthy seats. Carry `afterAlerts` forward from the supplied wait arguments so an alert is shown once.
+   Validate with `roundtable_check`, inspect its errors and projected calls, then start only
    the requested review with `roundtable_start`. Preserve its id and board URL. An unattended
    job sets `options.unattended: true`; an attended chat or browser review leaves it false.
 4. Keep using `roundtable_wait` through discussion and chairman synthesis. At `ask_user`,

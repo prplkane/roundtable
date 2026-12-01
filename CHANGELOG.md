@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.2
+
+- Give AgentLink up to ten seconds to finish its own shutdown after an ACP call ends normally. The earlier two-second limit could end it while a slow bridge was still exiting and leave an AgentLink connection lease behind. A call that was stopped, ran out of time or broke the connection rules is still ended after two seconds, and a stop or time limit that arrives during the longer wait shortens it to two seconds. The wait is also cut short a second before the call's time limit or the review deadline, to keep a finished reply from being discarded for returning late.
+
+## 0.8.1
+
+- Preserve the surrounding sentence when checking a research quote, including wrapped conditions. Count identical passages from user-supplied document mirrors once.
+- Recognize Gemini 4 Carbon and Neon in the direct model picker and select Hydrogen for lightweight research when Flash-Lite is unavailable.
+- Report verified Antigravity account access during profile refresh and show sign-in or model checks when a profile rejects setup. Diagnostic downloads retain recognized prerelease build numbers.
+- Explain deadlines that passed during a gap in board clock checks and keep the cancellation reason on saved chairman failures. Preserve reported usage when a reply arrives after the review deadline.
+- Identify a host connection that still has the previous installation loaded after a local upgrade and show how to reconnect it.
+
+- Surface rejected AgentLink logins on the board and in agent waits, with interactive recovery commands and optional browser notifications for sign-in and questions.
+- Keep disabled seats out of round and fallback-chairman projections while enforcing shared and per-profile caps. Check saved spend before offering or starting a verdict retry.
+- Report completed web searches, time spent waiting for the answer, and partial chairman output. Allow a separate verdict time limit in setup and on retry.
+- Show the direct CLI model options and exact budget keys when setup mixes AgentLink profiles with a direct researcher.
+
 ## 0.8.0
 
 - Add a per-review provider chat history setting for the searcher, seats and chairman.

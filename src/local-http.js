@@ -1,5 +1,5 @@
 // Shared loopback transport for the CLI and MCP. Never retries a write.
-import { VERSION } from './version.js';
+import { VERSION, clientReloadHint } from './version.js';
 
 export function localClient(port, signal, { requireCurrentVersion = false } = {}) {
   const base = `http://127.0.0.1:${port}`;
@@ -15,7 +15,7 @@ export function localClient(port, signal, { requireCurrentVersion = false } = {}
       const launchToken = /<meta name="roundtable-token" content="([a-f0-9]{32})">/.exec(await page.text())?.[1];
       if (!launchToken) throw new Error('This port did not serve a Roundtable launch token.');
       if (requireCurrentVersion && page.headers.get('x-roundtable-version') !== VERSION) {
-        throw new Error(`The board on port ${port} does not match Roundtable ${VERSION}. Finish active reviews, then restart that board with this installation.`);
+        throw new Error(clientReloadHint() || `The board on port ${port} does not match Roundtable ${VERSION}. Finish active reviews, then restart that board with this installation.`);
       }
       if (token && token !== launchToken) throw Object.assign(new Error('The launch token belongs to a different board session. Refresh it and retry.'), { status: 401 });
       token = launchToken;

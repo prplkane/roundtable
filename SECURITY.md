@@ -135,6 +135,7 @@ Demo mode uses scripted replies.
   runtime versions, fixed field names, seat numbers and source locations. No raw messages,
   prompts, replies, titles, URLs, account/model identifiers, credentials or personal paths are
   copied into these logs.
+  Prerelease versions may include a numbered alpha, beta or release candidate, or a fix build's hexadecimal revision. Other version labels appear as `unknown`.
   Failed calls also retain bounded timing, byte/event counts, exit outcomes and a fixed last
   stage such as waiting, reasoning or completion. These observations cannot establish an
   upstream service's cause. Complete usage received before a timeout still counts; missing

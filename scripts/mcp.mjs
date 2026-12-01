@@ -24,8 +24,10 @@ const review = { type: 'object', required: ['fieldNotes', 'seats'], additionalPr
     providerHistory: { type: 'string', enum: ['prefer-ephemeral', 'require-ephemeral', 'provider-default'], description: 'Defaults to prefer-ephemeral. Require checks every selected provider before any review prompt.' },
     unattended: { type: 'boolean', description: 'True only when nobody will answer. Attended reviews auto-continue after the answer window.' },
     questionWaitMs: integer(LIMITS.questionWaitMs),
+    callTimeoutMs: integer(LIMITS.callTimeoutMs),
+    chairmanTimeoutMs: { ...integer(LIMITS.chairmanTimeoutMs), description: 'Verdict call time limit. Defaults to the seat call time limit.' },
     autoContinueMs: integer(LIMITS.autoContinueMs),
-    budget: { type: 'object', additionalProperties: true, description: 'Per-provider caps, for example {"claude":{"tokens":160000}}. Check projected calls first.' },
+    budget: { type: 'object', additionalProperties: true, description: 'Use acp@PROFILE for each AgentLink profile and the direct vendor key for research, e.g. agy and acp@agy.' },
   }, additionalProperties: true },
 } };
 const descriptors = [
@@ -34,7 +36,7 @@ const descriptors = [
   ['models', 'Read model and reasoning choices with their display names, wire IDs and saved AgentLink defaults. Opens a new session without sending a prompt. Requires acceptance of profile-owned permissions.', object({ account: text(64), model: text(LIMITS.seatField), allowLimitedIsolation: { type: 'boolean' } }, ['account', 'allowLimitedIsolation']), false],
   ['check', 'Validate a proposed review and estimate its calls/tokens before starting. Makes no model call.', object({ review }, ['review']), true],
   ['start', 'Start the requested Roundtable review after check. Makes model calls within its limits. Returns an id, NOT a recommendation; keep calling wait through the chairman.', object({ review }, ['review']), false],
-  ['wait', 'Wait up to 25 seconds for questions or completion. A wait timeout is progress, not completion. After showing questions, pass afterRound to await the next step without repeating them.', object({ id, seconds: integer(LIMITS.waitSeconds), afterRound: round }, ['id']), true],
+  ['wait', 'Wait up to 25 seconds for questions or completion. A wait timeout is progress, not completion. After showing questions, pass afterRound to await the next step without repeating them.', object({ id, seconds: integer(LIMITS.waitSeconds), afterRound: round, afterAlerts: { type: 'integer', minimum: 0, description: 'Number of login alerts already shown to the user.' } }, ['id']), true],
   ['answer', 'Submit the user\'s real answers to the current round; read status first. Each answer says who wrote it: from "user" for the user\'s own reply, from "assistant" when you supplied it with the user\'s permission (also what a missing from means). The board and the seats see that declaration. May resume model calls. Silence is handled by the timer, not blank answers.', object({ id, round,
     answers: { type: 'array', maxItems: LIMITS.answers, items: object({ id: text(LIMITS.questionId), text: text(LIMITS.answer),
       from: { type: 'string', enum: ['user', 'assistant'], description: 'user: the user\'s own words, relayed. assistant: your own answer, given with the user\'s permission. Omitted counts as assistant.' } }, ['id', 'text']) },
@@ -43,7 +45,7 @@ const descriptors = [
   ['finish', 'On the user\'s request, end discussion and call the chairman with collected replies. Keep waiting for the verdict.', object({ id, message: text(LIMITS.message) }, ['id']), false],
   ['stop', 'Cancel this review, including an in-flight chairman, when the user asks to stop. Does not synthesize a recommendation.', object({ id, message: text(LIMITS.message) }, ['id']), false],
   ['resume', 'Resume an interrupted review when requested. Can make model calls; never automatically retry an uncertain write.', object({ id, message: text(LIMITS.message) }, ['id']), false],
-  ['verdict', 'Request a missing or failed chairman verdict when authorized and available in actions. Can make a model call; wait for completion.', object({ id }, ['id']), false],
+  ['verdict', 'Request a missing or failed chairman verdict when authorized and available in actions. Select an available verdictChoices ID. Can make a model call; wait for completion.', object({ id, choice: text(100), chairmanTimeoutMs: integer(LIMITS.chairmanTimeoutMs) }, ['id']), false],
 ];
 const TOOLS = descriptors.map(([command, description, inputSchema, readOnlyHint]) => ({
   name: `roundtable_${command}`, description, inputSchema,
@@ -102,7 +104,7 @@ async function serve(config) {
     const command = name.slice('roundtable_'.length);
     if (command !== 'guide') await ready(signal);
     if (signal.aborted) throw new Error('Tool request cancelled before dispatch.');
-    const flags = { port: config.port, id: input.id, refresh: input.refresh, seconds: input.seconds, 'after-round': input.afterRound };
+    const flags = { port: config.port, id: input.id, refresh: input.refresh, seconds: input.seconds, 'after-round': input.afterRound, 'after-alerts': input.afterAlerts };
     let body;
     if (['start', 'check'].includes(command)) body = input.review;
     else if (command === 'models') body = input;
@@ -112,9 +114,9 @@ async function serve(config) {
       if (['ask_user', 'await_user'].includes(result.nextAction?.type)) {
         result.nextAction.tool = 'roundtable_answer';
         result.nextAction.arguments = { id: result.id, ...result.nextAction.answerTemplate };
-        result.nextAction.wait = { tool: 'roundtable_wait', arguments: { id: result.id, afterRound: result.gate.round } };
+        result.nextAction.wait = { tool: 'roundtable_wait', arguments: { id: result.id, afterRound: result.gate.round, ...(result.alerts?.length ? { afterAlerts: result.alerts.length } : {}) } };
         result.nextAction.extend = { tool: 'roundtable_hold', arguments: { id: result.id, round: result.gate.round } };
-      } else if (!result.nextAction || result.nextAction.type === 'wait') result.nextAction = { type: 'wait', tool: 'roundtable_wait', arguments: { id: result.id }, instruction: 'Keep waiting through discussion and chairman synthesis. Only done with verdict.status ready is a completed recommendation.' };
+      } else if (!result.nextAction || result.nextAction.type === 'wait') result.nextAction = { type: 'wait', tool: 'roundtable_wait', arguments: { id: result.id, ...(result.alerts?.length ? { afterAlerts: result.alerts.length } : {}) }, instruction: 'Show any new login alert and its terminal command to the user now. Keep waiting through discussion and chairman synthesis. Only done with verdict.status ready is a completed recommendation.' };
       result.completed = result.status === 'done' && result.verdict?.status === 'ready';
     }
     return result;

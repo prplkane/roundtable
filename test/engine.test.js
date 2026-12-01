@@ -87,6 +87,32 @@ const disagreeForever = (vendor, round) => {
   return reply(vendor === 'claude' ? 'Ship now' : vendor === 'codex' ? 'Wait a sprint' : 'other: split it');
 };
 
+test('critique reserves only active ACP profiles and the available chairman while enforcing shared caps', async () => {
+  const seats = ['builder', 'integrity', 'cost'].map((account, i) => ({ id: 'seat-' + i, vendor: 'acp', account, lens: account, model: 'model-' + i }));
+  const caps = Object.fromEntries(seats.map(s => ['acp@' + s.account, { tokens: 500_000 }]));
+  for (const shared of [false, true]) {
+    const fr = fakeRunner((vendor, round, prior, prompt, seat) => {
+      if (seat.account === 'builder') throw Object.assign(new Error('Login expired'), { kind: 'auth' });
+      return reply(seat.account === 'integrity' ? 'opt-1' : 'opt-2');
+    });
+    const events = [];
+    const state = await createDebate({ fieldNotes: FIELD_NOTES, seats, chairman: { ...seats[0] }, runner: fr.runner, gate: autoGate,
+      options: { critiqueRounds: 1, callTimeoutMs: 40000, chairmanTimeoutMs: 90000, budget: { ...caps, ...(shared ? { acp: { tokens: 500_000 } } : {}) } },
+      emit: (type, event) => events.push(event) }).run();
+    assert.equal(fr.calls.filter(c => c.seat.account === 'builder').length, 1);
+    if (shared) {
+      assert.equal(state.stopReason, 'budget');
+      assert.ok(events.some(e => e.type === 'budget' && e.vendor === 'acp' && e.kind === 'tokens-unknown'));
+    } else {
+      assert.deepEqual(state.rounds[1].filter(r => r.valid).map(r => r.seat.account), ['integrity', 'cost']);
+      assert.equal(state.verdict.failed, false);
+      assert.equal(state.verdict.seat.model, 'model-1');
+      assert.equal(fr.calls.find(c => c.round === 'verdict').opts.timeoutMs, 90000);
+      assert.ok(fr.calls.filter(c => c.round !== 'verdict').every(c => c.opts.timeoutMs === 40000));
+    }
+  }
+});
+
 test('a timed-out seat explains its earlier missing usage and never disguises it as a measured cap exhaustion', async () => {
   const fr = fakeRunner(disagreeForever), events = [];
   let calls = 0;
@@ -104,6 +130,14 @@ test('a timed-out seat explains its earlier missing usage and never disguises it
   const block = events.find((e) => e.kind === 'seat-tokens-unknown');
   assert.equal(block.cause, 'timeout'); assert.equal(block.spent, 0); assert.equal(block.cap, 400000);
   assert.equal(state.verdict.failed, false, 'other providers can finish');
+});
+
+test('every call is told how long remains before its own limit or the review deadline', async () => {
+  const fr = fakeRunner(disagreeForever), seen = [];
+  await createDebate({ fieldNotes: FIELD_NOTES, seats: SEATS, chairman: { vendor: 'claude' }, gate: autoGate, store: stub(),
+    options: { critiqueRounds: 1, callTimeoutMs: 60_000, wallClockMs: 30_000 },
+    runner: async (vendor, prompt, sid, o) => { seen.push(o.remainingMs()); return fr.runner(vendor, prompt, sid, o); } }).run();
+  assert.ok(seen.length > 3 && seen.every((ms) => ms > 0 && ms <= 30_000), JSON.stringify(seen));
 });
 
 test('only seats in resume memory ask their CLI to keep the session; stateless calls and the chairman leave none', async () => {

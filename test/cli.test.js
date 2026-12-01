@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import net from 'node:net';
+import http from 'node:http';
+import { runAgent } from '../src/agent-client.js';
 import os from 'node:os';
 import path from 'node:path';
 import { terminalBanner, paintVendor } from '../src/terminal.js';
@@ -12,6 +14,32 @@ import { VERSION } from '../src/version.js';
 
 const CLI = path.resolve('src/cli.js');
 const freePort = () => new Promise((resolve, reject) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); }); s.on('error', reject); });
+
+test('agent wait surfaces a new or unseen login alert before waiting for the next round', async t => {
+  let alerts = [], streams = 0;
+  const server = http.createServer((req, res) => {
+    if (req.url.endsWith('/state')) {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ status: streams > 1 ? 'done' : 'running', alerts, revision: '1:' + streams, nextAction: { type: 'wait' } }));
+      return;
+    }
+    assert.ok(req.url.endsWith('/events'));
+    streams++;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (streams === 1) alerts = [{ profile: 'work', action: 'agentlink login work' }];
+    res.end('data: ' + JSON.stringify(streams === 1 ? { type: 'pool-down', vendor: 'acp', kind: 'auth' } : { type: 'done' }) + '\n\n');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const flags = { port: server.address().port, id: 'synthetic', seconds: 2 };
+  const first = await runAgent('wait', flags);
+  assert.equal(first.alerts[0].action, 'agentlink login work');
+  assert.match(first.nextAction.waitCommand, /--after-alerts 1/);
+  assert.equal((await runAgent('wait', flags)).status, 'running');
+  assert.equal(streams, 1, 'a newly attached client receives the existing alert immediately');
+  assert.equal((await runAgent('wait', { ...flags, 'after-alerts': 1 })).status, 'done');
+  assert.equal(streams, 2);
+});
 
 test('roundtable --help exits 0 and names every command; an unknown command exits 2', () => {
   const help = execFileSync(process.execPath, [CLI, '--help'], { encoding: 'utf8' });

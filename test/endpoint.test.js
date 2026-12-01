@@ -160,6 +160,11 @@ test('failures are classified: nothing listening is network, a slow server is ti
     assert.equal(killAll('debate-x', { kill: () => { throw new Error('a request is not a process'); } }), 1);
     await assert.rejects(p, (e) => e.kind === 'killed' && e.code === 'KILLED');
     assert.equal(liveChildren('debate-x').length, 0);
+    const abort = new AbortController();
+    const pending = run('q', null, { endpoint: { url: slow.url }, model: 'm', tag: 'sleeping-endpoint', signal: abort.signal });
+    abort.abort(Object.assign(new Error('synthetic'), { code: 'TIMEOUT' }));
+    await assert.rejects(pending, e => e.kind === 'timeout' && e.progress.outcome === 'timeout');
+    assert.equal(liveChildren('sleeping-endpoint').length, 0);
   } finally { await slow.close(); }
 
   const odd = await endpoint((req, body) => (body.messages[0].content === 'html' ? { status: 200, body: '<html>proxy page</html>' } : reply('')));

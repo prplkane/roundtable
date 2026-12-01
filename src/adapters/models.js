@@ -30,7 +30,11 @@ export const MODELS = {
 export function modelsByCapability(models = []) {
   const tier = (model) => {
     const name = `${model.id} ${model.label || ''}`.toLowerCase();
-    for (const [pattern, rank] of [[/\b(fable|astra)\b/, 6], [/\b(opus|argon)\b|\bgemini\b.*\bpro\b/, 5], [/\b(sol|sonnet)\b/, 4], [/\bterra\b/, 3], [/\b(flash|120b)\b/, 2], [/\b(haiku|luna|20b)\b/, 1]]) {
+    for (const [pattern, rank] of [
+      [/\b(fable|astra)\b|\bgemini[- ]4[- ](?:carbon|neon)\b/, 6],
+      [/\b(opus|argon)\b|\bgemini\b.*\bpro\b/, 5], [/\b(sol|sonnet)\b/, 4], [/\bterra\b/, 3],
+      [/\b(flash|120b)\b|\bgemini[- ]4[- ]hydrogen\b/, 2], [/\b(haiku|luna|20b)\b/, 1],
+    ]) {
       if (pattern.test(name)) return rank;
     }
     return 0;

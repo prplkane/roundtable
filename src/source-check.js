@@ -72,7 +72,7 @@ function visibleText(html) {
     const closing = match[0][1] === '/';
     if (!skip && hidden.has(tag) && !closing) skip = tag;
     else if (skip === tag && closing) skip = null;
-    if (!skip && blocks.has(tag)) parts.push('\n');
+    if (!skip && blocks.has(tag)) parts.push('\n\n');
     from = match.index + match[0].length;
   }
   if (!skip) parts.push(html.slice(from));
@@ -110,10 +110,17 @@ function pageEvidence(body, source, query, url) {
   const title = titleStart && plain(body.slice(titleStart.index + titleStart[0].length).split('<', 1)[0]).slice(0, 200) || url.hostname;
   const wanted = keywords(query);
   const claim = keywords(quote);
-  const passages = text.split(/\n+|(?<=[.!?])\s+(?=[A-Z])/u);
+  // Keep structural boundaries, but join the soft line wraps common in plain text and <pre>.
+  const paragraphs = text.split(/\n\s*\n|\f/u).map(p => p.replace(/\s+/gu, ' ').trim()).filter(Boolean);
+  const passages = paragraphs.flatMap(p => p.split(/(?<=[.!?])\s+(?=[\p{Lu}\d“"‘])/u));
   const shares = (words, set) => [...words].filter(w => set.has(w)).length;
-  const exact = quote.length >= 18 && quote.length <= 450 && claim.size >= 3 && norm(text).includes(norm(quote));
-  if (exact && shares(claim, wanted) >= 1) return { title, excerpt: quote };
+  const quoted = norm(quote);
+  if (quote.length >= 18 && quote.length <= 450 && claim.size >= 3 && shares(claim, wanted) >= 1 &&
+      paragraphs.some(p => norm(p).includes(quoted))) {
+    // A fragment can omit a condition or negation. Prefer its bounded source sentence.
+    const context = passages.find(p => p.length <= 450 && norm(p).includes(quoted));
+    return { title, excerpt: context || quote };
+  }
   // If search returned a paraphrase, send only an actual, relevant passage. The seat receives
   // the passage itself, never the original inference. Home pages need an exact quote.
   if (url.pathname === '/') return null;
@@ -132,7 +139,7 @@ export async function verifyResearchSources(sources, settings, signal, read = re
   const verification = { checked: 0, unavailable: 0, outsideScope: 0, unsupported: 0, duplicates: 0 };
   const kept = [], seen = new Set(), sameEvidence = new Set();
   const budget = AbortSignal.timeout(20_000);
-  async function check(source) {
+  async function check(source, fromScope = false) {
     signal.throwIfAborted();
     let url = new URL(source.url), issue = 'unavailable';
     verification.checked++;
@@ -150,8 +157,9 @@ export async function verifyResearchSources(sources, settings, signal, read = re
         const evidence = pageEvidence(page.body, source, settings.query, url);
         if (!evidence) { issue = 'unsupported'; break; }
         seen.add(url.href);
-        const key = JSON.stringify([url.hostname, evidence.title, norm(evidence.excerpt)]);
-        if (sameEvidence.has(key)) { issue = 'duplicates'; break; }
+        const excerpt = norm(evidence.excerpt);
+        const key = JSON.stringify([url.hostname, evidence.title, excerpt]);
+        if (sameEvidence.has(key) || (fromScope && kept.some(s => norm(s.excerpt) === excerpt))) { issue = 'duplicates'; break; }
         sameEvidence.add(key);
         kept.push({ ...source, id: 'S' + (kept.length + 1), url: url.href, ...evidence, publishedAt: publicationDate(page.body, source.publishedAt) });
         issue = null;
@@ -166,7 +174,7 @@ export async function verifyResearchSources(sources, settings, signal, read = re
     // Hosts and directory prefixes constrain search and are never crawled.
     for (const url of settings.sourceScopes || []) {
       if (new URL(url).pathname.endsWith('/') || sources.some(s => s.url === url) || budget.aborted) continue;
-      await check({ url, excerpt: settings.query, gatheredAt: sources[0]?.gatheredAt });
+      await check({ url, excerpt: settings.query, gatheredAt: sources[0]?.gatheredAt }, true);
     }
   }
   return { sources: kept, verification };

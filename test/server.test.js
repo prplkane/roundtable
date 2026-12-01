@@ -697,6 +697,49 @@ test('after a restart, a debate whose verdict was skipped gets one through /synt
   }
 });
 
+test('a saved overdue chairman exposes its timing and one selected seat recovers the verdict', { timeout: 60_000 }, async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'rt-deadline-'));
+  const slug = 'saved-chairman-timeout';
+  const dir = path.join(root, slug);
+  mkdirSync(dir);
+  const seats = [{ id: 'seat-0', vendor: 'codex', lens: 'risk' }, { id: 'seat-1', vendor: 'claude', lens: 'cost' }];
+  const gatheredAt = '2026-01-01T00:00:00.000Z';
+  const saved = [
+    { type: 'field-notes', schemaVersion: 3, fake: true, fieldNotes: { decision: 'Trial?', options: ['Trial', 'Wait'] }, seats,
+      chairman: { vendor: 'agy' }, options: { critiqueRounds: 0, research: { vendor: 'codex', query: 'trial', maxSearches: 1, timeoutMs: 60_000 } } },
+    { type: 'research', status: 'done', searches: 1, gatheredAt, sources: [{ url: 'https://example.org/trial', title: 'Trial', excerpt: 'A synthetic source.', publishedAt: null }] },
+    ...seats.map(seat => ({ type: 'reply', round: 0, seat, valid: true, text: 'A bounded trial.', stanceKey: 'opt-1', parsed: { agreeWith: [], disagree: [], new: [], assumptions: [] } })),
+    { type: 'stop', reason: 'consensus', rounds: 1 },
+    { type: 'verdict', failed: true, seat: { id: 'chairman', vendor: 'agy' }, errorKind: 'killed', cancelReason: 'wall-clock',
+      text: 'Chairman failed', progress: { elapsedMs: 12_366_714, timeoutMs: 480_000, outcome: 'timeout' } },
+  ];
+  const file = path.join(dir, 'transcript.jsonl');
+  const original = saved.map(row => JSON.stringify(row)).join('\n') + '\n';
+  writeFileSync(file, original);
+  const srv = await startFakeServer(root);
+  try {
+    const url = srv.base + '/api/debates/' + slug;
+    const state = () => fetch(url + '/state').then(r => r.json());
+    const before = await state();
+    assert.equal(before.verdict.reason, 'wall-clock');
+    assert.match(before.verdict.explanation, /3 h 18 min after the 8 min call limit/);
+    assert.equal(before.research.status, 'done');
+    assert.ok(before.verdictChoices.some(c => c.id === 'seat:seat-0' && c.available));
+    const retry = await fetch(url + '/synthesize', { method: 'POST', headers: { 'content-type': 'application/json', 'x-roundtable-token': srv.token },
+      body: JSON.stringify({ choice: 'seat:seat-0', chairmanTimeoutMs: 480_000 }) });
+    assert.equal(retry.status, 200, await retry.text());
+    await readEvents(await fetch(url + '/events'), e => e.type === 'done' && !e.replayed);
+    const after = await state();
+    assert.equal(after.verdict.status, 'ready');
+    assert.deepEqual(after.research, before.research);
+    assert.deepEqual(after.depth, before.depth);
+    const transcript = readFileSync(file, 'utf8');
+    assert.ok(transcript.startsWith(original));
+    const added = transcript.slice(original.length).trim().split('\n').map(JSON.parse);
+    assert.deepEqual(added.filter(r => r.type === 'attempt').map(r => [r.kind, r.seat.vendor]), [['verdict', 'codex']]);
+  } finally { srv.child.kill(); }
+});
+
 test('a seat on a named profile gets its own quota pool', { timeout: 60_000 }, async () => {
   const debatesDir = mkdtempSync(path.join(os.tmpdir(), 'rt-debates-'));
   const srv = await startFakeServer(debatesDir);
@@ -811,14 +854,23 @@ test('a verdict that failed for quota can be written with another chairman', { t
   const reply = (seat) => ({ type: 'reply', round: 0, seat, text: 'STANCE: opt-1', parsed: { pass: false, stance: 'opt-1', agreeWith: [], disagree: [], new: [], assumptions: [], question: null }, valid: true, errors: [], stanceKey: 'opt-1', failed: false });
   mkdirSync(path.join(debatesDir, slug));
   writeFileSync(path.join(debatesDir, slug, 'transcript.jsonl'), [
-    { type: 'field-notes', schemaVersion: 3, fake: true, fieldNotes: { decision: 'Another chairman?', options: ['Yes', 'No'] }, seats, chairman: { vendor: 'claude' }, options: { critiqueRounds: 0 } },
+    { type: 'field-notes', schemaVersion: 3, fake: true, fieldNotes: { decision: 'Another chairman?', options: ['Yes', 'No'] }, seats, chairman: { vendor: 'claude' }, options: { critiqueRounds: 0, budget: { codex: { tokens: 500000 } } } },
     reply(seats[0]), reply(seats[1]), { type: 'stop', reason: 'consensus', rounds: 1 },
+    { type: 'attempt', attemptId: 'unreported', kind: 'reply', round: 0, seat: seats[1], usage: null, errorKind: 'timeout' },
     { type: 'pool-down', key: 'claude@', vendor: 'claude', kind: 'quota', message: 'Claude: usage limit reached.' },
     { type: 'verdict', seat: { id: 'chairman', vendor: 'claude', lens: 'chairman' }, text: 'Chairman failed: Claude: usage limit reached.', failed: true, errorKind: 'quota' },
   ].map((r) => JSON.stringify(r)).join('\n') + '\n');
   const srv = await startFakeServer(debatesDir);
   try {
     const post = (b) => fetch(`${srv.base}/api/debates/${slug}/synthesize`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-roundtable-token': srv.token }, body: JSON.stringify(b) });
+    const saved = path.join(debatesDir, slug, 'transcript.jsonl');
+    const before = readFileSync(saved, 'utf8');
+    const snapshot = await fetch(`${srv.base}/api/debates/${slug}/state`).then(r => r.json());
+    const blocked = snapshot.verdictChoices.find(c => c.vendor === 'codex');
+    assert.equal(blocked.available, false); assert.match(blocked.reason, /unknown.*codex token cap/);
+    assert.equal((await post({ choice: blocked.id })).status, 400);
+    assert.equal((await post({ choice: 'direct:agy', chairmanTimeoutMs: 1 })).status, 400);
+    assert.equal(readFileSync(saved, 'utf8'), before, 'a refused retry has no transcript side effects');
     assert.equal((await post({ chairman: { vendor: 'nope' } })).status, 400);
     assert.equal((await post({ chairman: { transport: 'cli', vendor: 'agy' } })).status, 200);
     const events = await readEvents(await fetch(`${srv.base}/api/debates/${slug}/events`), (e) => e.type === 'done' && !e.replayed);
@@ -1195,6 +1247,30 @@ test('strict chat history checks every distinct profile and refuses unsupported 
     const saved = readFileSync(path.join(dir, 'transcript.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
     assert.equal(saved.filter(r => r.type === 'attempt' && r.kind === 'research').length, 0);
     assert.deepEqual(saved.filter(r => r.type === 'attempt').map(r => r.progress.providerHistory), ['ephemeral', 'ephemeral', 'ephemeral']);
+  } finally { srv.child.kill(); }
+});
+
+test('profile checks surface confirmed access and explain refused model choices before dispatch', { timeout: 45_000 }, async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'rt-profile-choices-'));
+  const emptyPath = path.join(root, 'empty');
+  mkdirSync(emptyPath);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^path$/i.test(key)));
+  const srv = await startServer(root, ['--no-open'], { ...env, PATH: emptyPath,
+    ROUNDTABLE_AGENTLINK_CLI: path.resolve('test/fixtures/fake-acp.mjs'), ACP_FIXTURE_MODE: 'rejected-choice' });
+  const post = (route, body) => fetch(srv.base + route, { method: 'POST', headers: { 'content-type': 'application/json', 'x-roundtable-token': srv.token }, body: JSON.stringify(body) });
+  try {
+    const { pools } = await (await post('/api/preflight', { pools: ['acp@agy', 'acp@work'], fresh: true })).json();
+    assert.deepEqual(pools.map(p => [p.key, p.loggedIn, p.quota]), [['acp@agy', true, null], ['acp@work', null, null]]);
+    const picker = await post('/api/profile-models', { account: 'claude', model: 'fake-choice', allowLimitedIsolation: true });
+    assert.equal(picker.status, 400);
+    assert.match((await picker.json()).error, /agentlink login claude/);
+    const preview = await post('/api/preview', { fieldNotes: { decision: 'Test choice?', options: ['A', 'B'] },
+      seats: [{ vendor: 'acp', account: 'work', model: 'fake-choice', lens: 'evidence' }, { vendor: 'acp', account: 'agy', lens: 'cost' }],
+      options: { allowLimitedIsolation: true } });
+    assert.equal(preview.status, 400);
+    const { error } = await preview.json();
+    assert.match(error, /agentlink status work/);
+    assert.doesNotMatch(error, /private fixture detail|partly completed/);
   } finally { srv.child.kill(); }
 });
 

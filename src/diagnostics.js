@@ -17,8 +17,10 @@ const SYSTEM_CODES = new Set(['STALL', 'ENOENT', 'EACCES', 'EPERM', 'ENOSPC', 'E
   'SEAT_LENS_REQUIRED', 'SEAT_LENS_DUPLICATE', 'SEAT_MOOD_REQUIRED']);
 const FILES = new Set(['server.js', 'store.js', 'history.js', 'engine.js', 'export.js', 'validate.js', 'estimate.js',
   'seats.js', 'preflight.js', 'diagnostics.js', 'snapshot.js', 'review-view.js', 'ui/app.js', 'ui/help.js', 'adapters/common.js', 'adapters/spawn.js',
-  'adapters/endpoint.js', 'adapters/claude.js', 'adapters/codex.js', 'adapters/agy.js']);
+  'adapters/endpoint.js', 'adapters/acp.js', 'adapters/claude.js', 'adapters/codex.js', 'adapters/agy.js']);
 const ID = /^RT-[a-f0-9]{16}$/;
+const RELEASE_VERSION = /^\d+\.\d+\.\d+(?:-(?:fix\.[a-f0-9]{7,40}|(?:alpha|beta|rc)\.\d+))?$/;
+const releaseVersion = (value) => typeof value === 'string' && value.length <= 80 && RELEASE_VERSION.test(value) ? value : 'unknown';
 const integer = (n, max) => Number.isInteger(n) && n >= 0 && n <= max;
 export const diagnosticId = () => `RT-${randomBytes(8).toString('hex')}`;
 
@@ -42,13 +44,13 @@ export function diagnosticAction(pathname) {
 function fields(input) {
   const out = { code: CODES.has(input?.code) ? input.code : 'request-failed',
     action: ACTIONS.has(input?.action) ? input.action : 'unknown' };
-  if (['claude', 'codex', 'agy', 'api'].includes(input?.vendor)) out.vendor = input.vendor;
+  if (['claude', 'codex', 'agy', 'api', 'acp'].includes(input?.vendor)) out.vendor = input.vendor;
   if (KINDS.has(input?.kind)) out.kind = input.kind;
   const progress = safeProgress(input?.progress);
   if (Object.keys(progress).length) out.progress = progress;
   if (SYSTEM_CODES.has(input?.systemCode)) out.systemCode = input.systemCode;
   if (['lens', 'moodText'].includes(input?.field)) out.field = input.field;
-  if (['human', 'wall-clock'].includes(input?.cancelReason)) out.cancelReason = input.cancelReason;
+  if (['human', 'wall-clock', 'finish', 'interrupted'].includes(input?.cancelReason)) out.cancelReason = input.cancelReason;
   for (const [key, max] of Object.entries({ seatIndex: 7, status: 599, round: 100, line: 1_000_000, column: 1_000_000 })) {
     if (integer(input?.[key], max)) out[key] = input[key];
   }
@@ -80,7 +82,7 @@ export function createDiagnostics(root, { mode = 'live', version = 'unknown', ma
   const dir = path.join(root, '_diagnostics');
   const current = path.join(dir, 'events.jsonl'), previous = path.join(dir, 'previous.jsonl');
   const environment = { mode: mode === 'demo' ? 'demo' : 'live',
-    version: /^\d+\.\d+\.\d+$/.test(version) ? version : 'unknown', platform: process.platform, nodeMajor: Number(process.versions.node.split('.')[0]) };
+    version: releaseVersion(version), platform: process.platform, nodeMajor: Number(process.versions.node.split('.')[0]) };
   let available = true, dropped = 0, windowAt = now(), count = 0;
   const safeFile = (file) => {
     let stat;
@@ -121,7 +123,7 @@ export function createDiagnostics(root, { mode = 'live', version = 'unknown', ma
             const e = JSON.parse(line);
             if (!ID.test(e.id) || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(e.at) || !CODES.has(e.code)) continue;
             entries.push({ id: e.id, at: e.at, ...fields(e), mode: e.mode === 'demo' ? 'demo' : 'live',
-              version: /^\d+\.\d+\.\d+$/.test(e.version) ? e.version : 'unknown',
+              version: releaseVersion(e.version),
               platform: ['win32', 'darwin', 'linux'].includes(e.platform) ? e.platform : 'other',
               ...(integer(e.nodeMajor, 1000) ? { nodeMajor: e.nodeMajor } : {}) });
           } catch { /* an interrupted diagnostic line is not a debate record */ }

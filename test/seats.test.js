@@ -220,6 +220,10 @@ test('a hidden mood on agy runs the lightest Gemini the account lists', async ()
   const { lightestModel, LIGHTEST } = await import('../src/seats.js');
   const here = ['gemini-4-argon-low', 'gemini-3.8-flash-high', 'gemini-3.8-flash-low', 'claude-opus-5-5-low', 'gpt-oss-120b-medium'];
   assert.equal(lightestModel('agy', here.map((id) => ({ id }))), 'gemini-3.8-flash-low');
+  const current = ['gemini-4-carbon-low', 'gemini-4-hydrogen-high', 'gemini-4-hydrogen-low'];
+  assert.equal(lightestModel('agy', current), 'gemini-4-hydrogen-low');
+  assert.equal(lightestModel('agy', [...here, ...current]), 'gemini-4-hydrogen-low');
+  assert.equal(lightestModel('agy', [...current, 'gemini-3.8-flash-lite-medium']), 'gemini-3.8-flash-lite-medium');
   assert.equal(lightestModel('agy', [...here, 'gemini-3.8-flash-lite-medium', 'gemini-3.8-flash-lite-low']), 'gemini-3.8-flash-lite-low', 'Flash Lite where offered');
   assert.equal(lightestModel('agy', [{ id: 'new-neon' }]), undefined, 'an old Flash fallback may have disappeared');
   assert.equal(lightestModel('codex', [{ id: 'new-sol' }]), undefined, 'a removed Luna is not selected automatically');

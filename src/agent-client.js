@@ -3,25 +3,26 @@ import { PROFILE_PROVIDERS, providerProfile } from './seats.js';
 import { localClient } from './local-http.js';
 
 export const HELP = {
-  usage: 'roundtable agent <status|models|check|start|wait|answer|hold|finish|stop|resume|verdict> [--port 4747] [--id review-id] [--input file|-] [--seconds 25] [--after-round round] [--refresh]',
+  usage: 'roundtable agent <status|models|check|start|wait|answer|hold|finish|stop|resume|verdict> [--port 4747] [--id review-id] [--input file|-] [--seconds 25] [--after-round round] [--after-alerts count] [--refresh]',
   commands: {
     status: 'Without --id: cached provider setup. With --id: current step, questions, latest positions and verdict. --refresh checks saved AgentLink profile availability without opening sessions.',
     models: 'Read advertised model and effort names, IDs and saved profile defaults without sending a prompt. Supply --input with account, allowLimitedIsolation: true and an optional model.',
     check: 'Validate --input and estimate calls/tokens without creating a review.',
     start: 'Start the review in --input. Uses the selected providers. Returns its id immediately.',
-    wait: 'Wait up to --seconds (1–30) for a question or completion. After presenting questions, use --after-round N to wait for the next step without asking the same questions again. Returns one state object, not an event log.',
+    wait: 'Wait up to --seconds (1–30) for a login alert, question or completion. Pass --after-alerts N after showing N alerts. After presenting questions, use --after-round N to wait for the next step without asking the same questions again. Returns one state object, not an event log.',
     answer: 'Send --input {round, answers:[{id:"q1",text:"..."}], message:"optional note"}, labelled as an agent note. Read the current state first; never invent a missing answer.',
     hold: 'Send --input {round} to give the user another answer window. This is a bounded extension, not an indefinite pause. It makes no model call.',
     stop: 'Cancel all in-flight calls, including the chairman; keep completed replies. A verdict runs later only if explicitly requested.',
     finish: 'End discussion and write the verdict from collected replies. Available after one complete round has a usable reply; may make a chairman call.',
     resume: 'Resume an interrupted review. May make provider calls.',
-    verdict: 'Request a missing or failed verdict from saved replies. May make a provider call.',
+    verdict: 'Request a verdict from saved replies using an available verdictChoices ID in input.choice. Optionally set input.chairmanTimeoutMs. May make a provider call.',
   },
   providerHistory: 'options.providerHistory defaults to prefer-ephemeral. Choose require-ephemeral with stateless memory to verify every selected provider before sending any review prompt. Choose provider-default to let each provider retain chats normally. Usage details show the outcome.',
   acp: 'Codex, Claude and Antigravity seats and chairmen default to AgentLink. Bare vendor codex, claude or agy selects its saved profile. For an exact profile, select vendor="acp" and account="profile-name" for each seat and the chairman. Requires stateless memory and allowLimitedIsolation=true after the person accepts profile-owned permissions, customization and billing. Roundtable denies client tools and stops reported tool activity. AgentLink must already be installed/configured. Set transport=cli explicitly for direct CLI seats. Missing token usage stays unknown and stops further calls for that seat under its cap; no live quota is inferred.',
   setup: 'Use roundtable server status to inspect the local board; roundtable server start launches it hidden if needed (add --fake for a free test). After an update, server restart refuses active reviews. This client reads its launch token locally; it never prints or stores the token.',
   input: 'check/start accept the same {fieldNotes,seats,chairman,options} JSON as the board. Check available providers first. Every result with an id carries board, a link where a person can watch the review in a browser; offer it, do not open it.',
   recipe: {
+    login: 'Report each new entry in alerts immediately. Show its action for the user to run in a terminal. Continue watching the other seats. Pass afterAlerts from the next wait to acknowledge displayed alerts.',
     questions: 'When nextAction.type is ask_user, present gate.questions with an available user-input tool; if unavailable, ask in normal chat. Tell the user when the answer window closes (gate.secondsUntilAutoContinue, or gate.autoContinueAtIso; autoContinueAt is epoch milliseconds) and that unknowns stay unknown. Send the user\'s own reply as answers with from "user"; anything you add yourself goes in message, or in an answer with from "assistant". Do not just print JSON or answer for the user. In an async host, use nextAction.waitCommand while the question is pending; await_user means it has already been shown, so do not ask again. Read status before sending the user reply; if the round has advanced, preserve the reply and report that it was not submitted. Use hold only when the person needs more time, never as an automatic keepalive.',
     size: 'Normally use two seats, critiqueRounds 1 (the engine default), memory stateless and an explicit budget per vendor: up to five calls before repairs. Use 0 only for a requested quick comparison and disclose that the seats did not respond to each other. Consider 2 for a requested deep review or a decision with several consequential trade-offs, within the user\'s time and budget. Consensus can end discussion early. Do not automatically start another review or exceed agreed limits because disagreement remains.',
     completion: 'A start acknowledgement or seat positions are not a completed review. Keep waiting through status running and verdict until status done and verdict.status ready. If interrupted, failed, skipped or missing, report that limitation instead of supplying your own chairman result. Include the review id, board link and depth.completedCritiqueRounds in the final report.',
@@ -75,8 +76,10 @@ export async function runAgent(command, flags = {}, input, signal) {
       if (!Number.isInteger(seconds) || seconds < LIMITS.waitSeconds[0] || seconds > LIMITS.waitSeconds[1]) throw new Error('Wait seconds must be a whole number from 1 to 30.');
       const afterRound = flags['after-round'] == null ? -1 : Number(flags['after-round']);
       if (!Number.isInteger(afterRound) || afterRound < -1 || afterRound > LIMITS.critiqueRounds[1] || flags['after-round'] != null && afterRound < 0) throw new Error('After round must be a whole number from 0 to 8.');
+      const afterAlerts = Number(flags['after-alerts'] ?? 0);
+      if (!Number.isSafeInteger(afterAlerts) || afterAlerts < 0) throw new Error('After alerts must be a nonnegative count.');
       result = await request(`${route}/state`);
-      if (['researching', 'running', 'verdict'].includes(result.status) || result.status === 'waiting' && (result.gate?.round === afterRound || result.gate?.mode === 'countdown' && !result.gate.questions.length)) {
+      if ((result.alerts?.length || 0) <= afterAlerts && (['researching', 'running', 'verdict'].includes(result.status) || result.status === 'waiting' && (result.gate?.round === afterRound || result.gate?.mode === 'countdown' && !result.gate.questions.length))) {
         const controller = new AbortController(), timer = setTimeout(() => controller.abort(), seconds * 1000);
         const waiting = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
         let reader;
@@ -98,7 +101,7 @@ export async function runAgent(command, flags = {}, input, signal) {
               const event = buffer.slice(0, end).split('\n').find((line) => line.startsWith('data: ')); buffer = buffer.slice(end + 2);
               if (event) {
                 const update = JSON.parse(event.slice(6));
-                if (['done', 'error', 'interrupted'].includes(update.type) || update.type === 'gate' && update.round !== afterRound && (update.questions?.length || update.mode === 'blocking')) finished = true;
+                if (['done', 'error', 'interrupted'].includes(update.type) || update.type === 'pool-down' && update.kind === 'auth' && update.vendor === 'acp' || update.type === 'gate' && update.round !== afterRound && (update.questions?.length || update.mode === 'blocking')) finished = true;
               }
             }
           }
@@ -126,8 +129,9 @@ export async function runAgent(command, flags = {}, input, signal) {
   }
   if (['ask_user', 'await_user'].includes(result.nextAction?.type)) {
     result.nextAction.command = `agent answer --port ${port} --id ${flags.id} --input -`;
-    result.nextAction.waitCommand = `agent wait --port ${port} --id ${flags.id} --after-round ${result.gate.round}`;
+    result.nextAction.waitCommand = `agent wait --port ${port} --id ${flags.id} --after-round ${result.gate.round}${result.alerts?.length ? ' --after-alerts ' + result.alerts.length : ''}`;
     result.nextAction.extend = { command: `agent hold --port ${port} --id ${flags.id} --input -`, input: { round: result.gate.round } };
   }
+  if (result.nextAction?.type === 'wait' && result.alerts?.length) result.nextAction.waitCommand = `agent wait --port ${port} --id ${flags.id} --after-alerts ${result.alerts.length}`;
   return { ok: true, ...result };
 }

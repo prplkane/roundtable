@@ -298,6 +298,6 @@ export function rebuildDebate(rows) {
   if (accepted) events.push({ ...accepted, type: 'accepted' });
   return {
     fieldNotes, research, seats: seatsWithSessions, chairman: head.chairman, options: head.options,
-    rounds, humanNotes, initialNotes, partialRound, finished, synthesis, deadlineAt, accepted, stopReason: stop?.reason ?? null, stopContext: stop?.context ?? null, verdict, nextRound: rounds.length, events, ledger, policyFailures, recoveryWarnings,
+    rounds, humanNotes, initialNotes, partialRound, finished, synthesis, deadlineAt, accepted, stopReason: stop?.reason ?? null, stopContext: stop?.context ?? null, verdict, down: Object.fromEntries(downs.map((row) => [row.key, row])), nextRound: rounds.length, events, ledger, policyFailures, recoveryWarnings,
   };
 }
