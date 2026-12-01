@@ -306,6 +306,7 @@ export const ADAPTERS = {
         if (i < 0) throw moved('Codex');
         return [...args.slice(0, i), 'web_search="live"', ...args.slice(i + 1)];
       },
+      searchComplete: (e) => e.type === 'item.completed',
       searchIds: (e) => (codexSearch(e) ? [e.item.id] : []),
       foreignTool: (events) => codexTools(events.filter((e) => !codexSearch(e))),
       // Stop a search that reports no progress for 40 seconds. This is a local recovery policy,
@@ -390,6 +391,7 @@ export const ADAPTERS = {
       args: (args) => args,
       searchHint: ({ maxSearches }) => maxSearches === 1 ? 'Plan one focused search and answer from its results.'
         : 'Plan independent queries first and request them together in one model response. Finish from that batch unless a material evidence gap requires a follow-up within the limit.',
+      searchComplete: (e) => e.step_update?.state === 'DONE',
       searchIds: (e) => {
         const names = agyToolNames(e), i = e?.step_update?.step_index;
         return names.length === 1 && names[0] === AGY_SEARCH ? [Number.isSafeInteger(i) ? `step-${i}` : null] : [];

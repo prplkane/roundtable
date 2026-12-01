@@ -1,9 +1,34 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { safeProgress, progressText, providerHistoryText } from '../src/progress.js';
+import { safeProgress, progressText, providerHistoryText, deadlineExplanation, researchTimeoutHint } from '../src/progress.js';
 import { makeAdapter } from '../src/adapters/common.js';
 import { createDebate } from '../src/engine.js';
+import { runProcess, liveChildren } from '../src/adapters/spawn.js';
+
+test('saved timings distinguish an overdue record, a measured board gap and an ordinary research timeout', () => {
+  const historic = { elapsedMs: 12_366_714, timeoutMs: 480_000, outcome: 'timeout' };
+  assert.match(deadlineExplanation('wall-clock', historic), /3 h 18 min after the 8 min call limit.*cannot distinguish/);
+  assert.equal(deadlineExplanation('human', historic), '');
+  assert.equal(deadlineExplanation('policy', historic), '');
+  assert.equal(deadlineExplanation('timeout', { ...historic, elapsedMs: 480_004 }), '');
+  assert.deepEqual(safeProgress({ boardGapMs: 'private text' }), {});
+  const research = { elapsedMs: 180_003, timeoutMs: 180_000, searches: 6, completedSearches: 6, stage: 'awaiting-answer', outcome: 'timeout' };
+  assert.match(researchTimeoutHint(research), /searches finished/);
+  assert.match(researchTimeoutHint({ elapsedMs: 180003, timeoutMs: 179999, idleMs: 124232, stage: 'searching', outcome: 'timeout' }), /last reported activity.*2 min 4 s before the timeout/);
+  assert.match(researchTimeoutHint({ ...research, boardGapMs: 120_000 }), /clock checks/);
+  assert.doesNotMatch(researchTimeoutHint({ ...research, boardGapMs: 120_000 }), /lower research effort/);
+});
+
+test('a deadline signal stops just its own CLI and releases the registered child', async () => {
+  const abort = new AbortController();
+  const tag = 'synthetic-deadline';
+  const result = runProcess({ file: process.execPath, prefix: [] }, ['-e', 'setTimeout(() => {}, 30000)'], { tag, signal: abort.signal });
+  assert.equal(liveChildren(tag).length, 1);
+  abort.abort(Object.assign(new Error('synthetic'), { code: 'TIMEOUT' }));
+  await assert.rejects(result, e => e.code === 'TIMEOUT' && e.progress.outcome === 'timeout');
+  assert.equal(liveChildren(tag).length, 0);
+});
 
 test('transport diagnostics admit only bounded numbers and fixed stages, never provider content', () => {
   const raw = { elapsedMs: 300000, timeoutMs: 300000, firstOutputMs: 2000, idleMs: 290000,

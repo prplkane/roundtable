@@ -39,6 +39,35 @@ test('the agent CLI rejects a mismatched board before posting a review, includin
   assert.deepEqual(requests, [['GET', '/'], ['GET', '/']]);
 });
 
+test('a host left open during an upgrade asks for reconnection before dispatching a review', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'rt-client-upgrade-'));
+  await cp(path.join(ROOT, 'src'), path.join(dir, 'src'), { recursive: true });
+  await mkdir(path.join(dir, 'scripts'));
+  const script = path.join(dir, 'scripts', 'mcp.mjs');
+  await cp(MCP, script);
+  const pkg = path.join(dir, 'package.json');
+  await writeFile(pkg, JSON.stringify({ type: 'module', version: '1.0.0' }));
+  const routes = [];
+  const server = http.createServer((req, res) => {
+    routes.push([req.method, req.url]);
+    res.end(JSON.stringify({ service: 'roundtable', apiVersion: LOCAL_API_VERSION, version: '1.0.1',
+      instanceId: 'a'.repeat(32), mode: 'live', dataDir: dir }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const client = mcpClient(process.execPath, [script, '--no-start', '--port', String(server.address().port)], { env: { ...process.env, ROUNDTABLE_DEBATES_DIR: dir } });
+  t.after(async () => {
+    await client.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  });
+  assert.equal((await client.initialize()).serverInfo.version, '1.0.0');
+  await writeFile(pkg, JSON.stringify({ type: 'module', version: '1.0.1' }));
+  const response = await client.tool('verdict', { id: 'saved', choice: 'seat:seat-0' });
+  assert.equal(response.ok, false);
+  assert.match(response.error, /1\.0\.0.*1\.0\.1.*Reconnect the Roundtable MCP server/);
+  assert.doesNotMatch(response.error, /server restart/);
+  assert.deepEqual(routes, [['GET', '/api/health']]);
+});
+
 test('MCP retries slow and reset health reads, reads the catalogue once, and refuses mismatched boards', { timeout: 15000 }, async (t) => {
   let mode = 'live', reads = 0, catalogueReads = 0, version = VERSION, legacy = false;
   const dataDir = path.join(os.tmpdir(), 'synthetic-roundtable-health');

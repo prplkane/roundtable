@@ -54,6 +54,8 @@ test('model pickers put stronger families first and keep unknown models', async 
   const mixed = ['gemini-4-flash', 'claude-haiku-4-5', 'claude-opus-5-5', 'gemini-4-argon', 'claude-sonnet-5-5', 'new-model'].map((id) => ({ id }));
   assert.deepEqual(modelsByCapability(mixed).map((m) => m.id), ['claude-opus-5-5', 'gemini-4-argon', 'claude-sonnet-5-5', 'gemini-4-flash', 'claude-haiku-4-5', 'new-model']);
   assert.equal(mixed[0].id, 'gemini-4-flash', 'sorting must not mutate the catalogue');
+  const current = ['gemini-3.8-flash', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-neon'].map(id => ({ id }));
+  assert.deepEqual(modelsByCapability(current).map(m => m.id), ['gemini-4-carbon', 'gemini-4-neon', 'gemini-3.8-flash', 'gemini-4-hydrogen']);
 });
 
 test('a live Codex catalogue replaces hints, keeping only listed models and their advertised effort levels', async () => {

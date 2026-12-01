@@ -10,6 +10,13 @@ if (process.argv[2] === 'list') {
   process.exit(0);
 }
 const scenario = process.env.ACP_FIXTURE_MODE || 'review';
+if (process.argv[2] === 'status') {
+  if (scenario === 'old-status') process.exit(2);
+  const name = process.argv[3];
+  const auth = scenario === 'rejected-choice' ? (name === 'claude' ? 'login-required' : 'credentials-present') : scenario;
+  console.log(JSON.stringify({ name, auth, ...(name === 'agy' ? { provider: 'antigravity', source: 'antigravity-models' } : {}), privateField: 'never expose' }));
+  process.exit(auth === 'login-required' ? 1 : 0);
+}
 const mode = scenario === 'mixed-history' ? (process.argv[3] === 'agy' ? 'close-only' : 'claude-history') : scenario;
 const log = (event) => { if (process.env.ACP_FIXTURE_LOG) appendFileSync(process.env.ACP_FIXTURE_LOG, JSON.stringify({ pid: process.pid, ...event }) + '\n'); };
 const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
@@ -25,6 +32,7 @@ if (process.argv[2] === 'models') {
   const chosen = process.argv.includes('--model') ? process.argv[process.argv.indexOf('--model') + 1] : option.currentValue;
   log({ inspect: chosen });
   if (mode === 'beta2') { console.error('INVALID_ARGUMENT: Unknown command. Run agentlink --help.'); process.exit(1); }
+  if (mode === 'rejected-choice' && process.argv.includes('--model')) { console.error('OPTIONS_REJECTED: private fixture detail'); process.exit(1); }
   const defaults = mode === 'stale-default' ? { model: 'removed' } : mode === 'saved-default' ? { model: 'fake-choice', effort: 'deep' } : {};
   const choices = (o) => o.options.map(({ value: id, name }) => ({ id, name }));
   console.log(JSON.stringify({ name: process.argv[3], defaults,
@@ -39,7 +47,11 @@ let pending, negotiated, history;
 log({ start: true, account: process.argv[3], cwd: process.cwd(), script: process.argv[1] });
 const reader = createInterface({ input: process.stdin });
 if (mode === 'stubborn') setInterval(() => {}, 1000);
-reader.on('close', () => { if (mode === 'stubborn') return; log({ exit: true }); process.exit(0); });
+reader.on('close', () => {
+  if (mode === 'stubborn') return;
+  const exit = () => { log({ exit: true }); process.exit(0); };
+  if (mode === 'slow-exit') setTimeout(exit, 2500); else exit(); // slow-exit: cleanup that outlasts a short reaper
+});
 reader.on('line', (line) => {
   const message = JSON.parse(line);
   log({ rpc: message });
@@ -77,6 +89,7 @@ reader.on('line', (line) => {
     return answer({ configOptions });
   }
   if (message.method === 'session/set_config_option') {
+    if (mode === 'rejected-choice') return send({ id: message.id, error: { code: -32603, message: 'private fixture detail' } });
     if (mode !== 'unconfirmed') configOptions = configOptions.map((o) => (o.configId ?? o.id) === message.params.configId ? { ...o, currentValue: message.params.value } : o);
     return answer({ configOptions });
   }
@@ -93,6 +106,11 @@ reader.on('line', (line) => {
   }
   if (message.method !== 'session/prompt') return;
   pending = message.id;
+  if (mode === 'partial-wait') {
+    update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'private thought' } });
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial answer' } });
+    return;
+  }
   if (mode === 'wait') return;
   if (mode === 'permission') return send({ id: 'tool-request', method: 'session/request_permission', params: { sessionId: sid, toolCall: { toolCallId: 'edit', title: 'Edit', kind: 'edit' }, options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }] } });
   if (mode === 'filesystem') return send({ id: 'file-request', method: 'fs/read_text_file', params: { sessionId: sid, path: 'never-read' } });

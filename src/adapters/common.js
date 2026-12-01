@@ -203,7 +203,9 @@ export function makeAdapter(name, overrides = {}) {
     // the last event that moved the call on: a CLI's reconnect or retry notice says it has been
     // waiting, so the searcher's silence limit counts on through it, unless the searcher's
     // reconnects are bounded and worth waiting for (config.js reconnectIsProgress)
-    let progressAt = Date.now();
+    const started = Date.now();
+    let progressAt = started, lastProgress, updates = 0;
+    const searchCounts = () => observer ? { searches: observer.searches, ...(searching.searchComplete ? { completedSearches: observer.completed } : {}) } : {};
     const notice = (event) => event?.type === 'error' && /reconnect|retry|stream.*disconnect/i.test(event.message || '');
     const inspect = (chunk) => {
       pendingLine += chunk;
@@ -217,10 +219,13 @@ export function makeAdapter(name, overrides = {}) {
         eventCount++;
         if (!notice(event) || searching?.reconnectIsProgress) progressAt = Date.now();
         if (event?.type === 'turn.completed' || event?.type === 'result' || event?.event === 'result') stage = 'completed';
+        else if (event?.step_update?.step_type === 'agent_response') stage = event.step_update.text_delta ? 'reply' : 'awaiting-answer';
         else if (event?.item?.type === 'reasoning' || event?.message?.content?.some?.((c) => c?.type === 'thinking')) stage = 'reasoning';
         else if (event?.item?.type === 'agent_message' || event?.type === 'assistant') stage = 'reply';
         else if (stage === 'waiting') stage = 'started';
-        if (observer?.accept(event)) stage = 'searching';
+        if (observer?.accept(event, searching.searchComplete?.(event))) {
+          stage = searching.searchComplete && observer.completed === observer.searches ? 'awaiting-answer' : 'searching';
+        }
         if (name === 'codex') {
           if (event?.type === 'item.completed' && event.item?.type === 'agent_message' && typeof event.item.text === 'string' && event.item.text.trim()) hasReply = true;
           if (event?.type === 'turn.completed') terminalUsage = !!usageCounters({ input: event.usage?.input_tokens, output: event.usage?.output_tokens,
@@ -233,6 +238,13 @@ export function makeAdapter(name, overrides = {}) {
             throw Object.assign(new Error(String(event.error?.message || 'Codex reported a failed turn.').slice(0, 1000)), { code: 'CLI_FAILURE' });
           }
         }
+        if (opts.onProgress && updates < 64) {
+          const key = [stage, observer?.searches, observer?.completed].join('/');
+          if (key !== lastProgress) {
+            lastProgress = key; updates++;
+            opts.onProgress({ stage, elapsedMs: Date.now() - started, timeoutMs, ...searchCounts() });
+          }
+        }
         const tool = streamMode ? guard?.(event.event === 'result' ? event.result : {}, [event])
           : cfg.output === 'jsonl' ? guard?.([event]) : guard?.(event);
         if (tool) { stage = 'tool'; throw Object.assign(new Error('Provider reported prohibited tool activity.'), { code: 'TOOL_POLICY', usedTools: true }); }
@@ -242,7 +254,7 @@ export function makeAdapter(name, overrides = {}) {
     };
     try { res = await runProcess(bin, args, {
       // opts.minimal: the seat runs as cheaply as the vendor allows (cfg.minimalEnv, if any)
-      stdin, cwd: opts.cwd, timeoutMs, env: { ...cleanEnv(home), ...cfg.env, ...(opts.minimal && cfg.minimalEnv) }, tag: opts.tag ?? null,
+      stdin, cwd: opts.cwd, timeoutMs, signal: opts.signal, env: { ...cleanEnv(home), ...cfg.env, ...(opts.minimal && cfg.minimalEnv) }, tag: opts.tag ?? null,
       onStdout: inspect, completionGraceMs: cfg.completionGraceMs,
       stallMs: searching?.stallMs || 0, progressAt: () => progressAt, // the searcher only: a search that went silent (config.js)
     }); } catch (e) { processError = e; res = { stdout: e.stdout || '', stderr: e.stderr || '', code: null, ms: e.ms || 0, progress: e.progress }; }
@@ -312,7 +324,7 @@ export function makeAdapter(name, overrides = {}) {
     } : null;
     // A CLI can report dollars without tokens. Preserve both the charge and its cumulative
     // reading separately so a restart does not charge that part of the session again.
-    const progress = safeProgress({ ...res.progress, eventCount, stage, ...(reconnects ? { reconnects } : {}),
+    const progress = safeProgress({ ...res.progress, eventCount, stage, ...searchCounts(), ...(reconnects ? { reconnects } : {}),
       ...(processError?.code === 'PROVIDER_PROTOCOL' ? { outcome: 'protocol' } : {}),
       ...(usedTools || processError?.usedTools ? { outcome: 'policy' } : {}),
     });

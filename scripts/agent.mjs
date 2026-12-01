@@ -13,7 +13,7 @@ try {
     while (args.length) {
       const key = args.shift();
       if (key === '--refresh') { flags.refresh = true; continue; }
-      if (!['--port', '--id', '--input', '--seconds', '--after-round'].includes(key) || !args.length || Object.hasOwn(flags, key.slice(2))) throw new Error('Invalid or repeated option. Use agent --help.');
+      if (!['--port', '--id', '--input', '--seconds', '--after-round', '--after-alerts'].includes(key) || !args.length || Object.hasOwn(flags, key.slice(2))) throw new Error('Invalid or repeated option. Use agent --help.');
       flags[key.slice(2)] = args.shift();
     }
     async function input(required = true) {

@@ -148,6 +148,7 @@
           <div class="field"><label class="label help-label" data-help="critique" tabindex="0" for="critique-rounds" aria-describedby="help-critique">Critique rounds</label><input id="critique-rounds" type="number" min="0" max="8" value="1" aria-describedby="help-critique"></div>
           <div class="field"><label class="label help-label" data-help="auto" tabindex="0" for="auto" aria-describedby="help-auto">Review window (s)</label><input id="auto" type="number" min="0.1" step="0.1" max="600" value="15" aria-describedby="help-auto"></div>
           <div class="field"><label class="label help-label" data-help="questionWait" tabindex="0" for="question-wait" aria-describedby="help-questionWait">Answer window (s)</label><input id="question-wait" type="number" min="0.1" step="0.1" max="600" value="120" aria-describedby="help-questionWait"></div>
+          <div class="field"><label class="label" for="chair-time">Verdict time limit (s)</label><input id="chair-time" type="number" min="30" max="1800" placeholder="Seat time limit"></div>
           <div class="field"><label class="label help-label" data-help="wall" tabindex="0" for="wall" aria-describedby="help-wall">Wall clock (min)</label><input id="wall" type="number" min="1" max="180" value="30" aria-describedby="help-wall"></div>
           <div class="field"><label class="label help-label" data-help="providerHistory" tabindex="0" for="provider-history-mode" aria-describedby="help-providerHistory">Provider chat history</label><select id="provider-history-mode" aria-describedby="help-providerHistory"><option value="prefer-ephemeral">Keep out of history when possible</option><option value="require-ephemeral">Require a non-saving session</option><option value="provider-default">Use provider default</option></select></div>
           <div class="field"><label class="label help-label" data-help="memory" tabindex="0" for="memory" aria-describedby="help-memory">Memory</label><select id="memory" aria-describedby="help-memory"><option value="stateless">stateless: fresh call per round</option><option value="resume">resume: re-send the thread</option></select></div>
@@ -173,11 +174,13 @@
 
     <!-- Board screen -->
     <section id="board" class="screen" hidden>
+      <div id="login-alert" role="alert" aria-atomic="true"></div>
       <div id="banners" class="banners" role="status" aria-live="polite"></div>
       <!-- Quota first, as one quiet line; its table opens beneath the line, so the toggle never
            moves. Then the question heads the state, the conclusion and the rounds. -->
       <div class="usage-line" aria-label="Usage">
         <div id="usage-summary" class="usage-summary" aria-label="Reported quota remaining"></div>
+        <button class="fold-toggle" id="review-notifications" type="button" hidden>Enable review notifications</button>
         <button class="fold-toggle" id="usage-toggle" type="button" aria-expanded="false" aria-controls="usage-details">Usage details</button>
       </div>
       <div id="usage-details" class="panel usage-details" hidden>

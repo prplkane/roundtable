@@ -143,14 +143,14 @@ export async function run(prompt, sessionId = null, opts = {}) {
   try {
     res = await fetch(`${url}/chat/completions`, {
       method: 'POST', headers, body: JSON.stringify(body), redirect: 'error', // a redirect would carry the key elsewhere
-      signal: AbortSignal.any([call.signal, AbortSignal.timeout(timeoutMs)]),
+      signal: AbortSignal.any([call.signal, AbortSignal.timeout(timeoutMs), ...(opts.signal ? [opts.signal] : [])]),
     });
     firstOutputMs = Date.now() - t0; lastOutputAt = Date.now(); stage = 'headers';
     text = await responseText(res, (bytes) => { stdoutBytes = bytes; lastOutputAt = Date.now(); stage = 'body'; });
   } catch (e) {
     const cause = e?.cause || e;
-    if (call.signal.aborted) throw fail('stopped before it answered.', { kind: 'killed', code: 'KILLED', progress: progress('cancelled') });
-    if (e?.name === 'TimeoutError' || cause?.name === 'TimeoutError') throw fail(`did not answer in time. ${progressText(progress('timeout'))} Save the error log before retrying.`, { kind: 'timeout', code: 'TIMEOUT', progress: progress('timeout') });
+    if (e?.name === 'TimeoutError' || cause?.name === 'TimeoutError' || opts.signal?.reason?.code === 'TIMEOUT') throw fail(`did not answer in time. ${progressText(progress('timeout'))} Save the error log before retrying.`, { kind: 'timeout', code: 'TIMEOUT', progress: progress('timeout') });
+    if (call.signal.aborted || opts.signal?.aborted) throw fail('stopped before it answered.', { kind: 'killed', code: 'KILLED', progress: progress('cancelled') });
     if (e?.code === 'RESPONSE_TOO_LARGE') throw fail(e.message, { code: e.code });
     throw fail(`could not reach ${host} (${cause?.code || cause?.message || e.message}).`, { kind: 'network' });
   } finally { call.release(); }

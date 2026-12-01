@@ -57,6 +57,30 @@ test('a paraphrase can yield only the actual passage and a supplied document can
   assert.equal(fallback.verification.checked, 1);
 });
 
+test('a quoted fragment keeps its condition across a soft wrap but stays within its sentence', async () => {
+  const fragment = 'queued records may be discarded.';
+  const opts = { query: 'When may queued records be discarded?' };
+  for (const wrap of ['\n', '\r\n']) {
+    const page = '<pre>Entries are retained by default. If the owner cancels the upload,'
+      + wrap + '   queued records may be discarded. Other uploads continue.</pre>';
+    const result = await check([source(doc, fragment)], opts, async () => ({ body: page }));
+    assert.equal(result.sources[0].excerpt, 'If the owner cancels the upload, queued records may be discarded.');
+  }
+  const separated = '<p>Other uploads continue.</p><p>Queued records may be discarded.</p>';
+  const result = await check([source(doc, fragment)], opts, async () => ({ body: separated }));
+  assert.equal(result.sources[0].excerpt, 'Queued records may be discarded.');
+});
+
+test('document fallback reads across wrapped lines and counts the same passage on mirrors once', async () => {
+  const mirror = 'https://mirror.example.org/one';
+  const opts = { query: 'Memo 734 describes local clocks. How do delivery clients interpret offsets in stored timestamps?', sourceScopes: [doc, mirror] };
+  const page = 'Memo 734 | Local Clocks | Document date\n\nDelivery clients interpret\n   offsets in stored timestamps as signed minutes.';
+  const result = await check([], opts, async () => ({ body: page }));
+  assert.deepEqual(result.sources.map(s => s.excerpt), ['Delivery clients interpret offsets in stored timestamps as signed minutes.']);
+  assert.equal(result.verification.checked, 2);
+  assert.equal(result.verification.duplicates, 1);
+});
+
 test('checks accept only public destinations and bounded redirects and propagate cancellation', async () => {
   for (const ip of ['127.0.0.1', '169.254.1.1', '192.168.1.1', '100.64.0.1', '224.0.0.2', '::1', '::ffff:127.0.0.1', 'fc00::1', '2001:db8::1', '2002::1']) assert.equal(publicAddress(ip), false, ip);
   for (const ip of ['1.1.1.1', '2606:4700:4700::1111']) assert.equal(publicAddress(ip), true, ip);

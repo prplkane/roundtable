@@ -101,6 +101,7 @@ other projects. Do not substitute ordinary subagents and call their result a Rou
 
 After an update, finish active reviews, run `roundtable server restart` (add `--fake` or
 `--port N` for that board), reload the assistant's MCP connection and refresh the browser.
+When the board already reports the installed version and an open chat reports an older client, reconnect Roundtable in that host or open a new chat.
 `roundtable server status` inspects the board; `stop` stops it. Stop/restart requires the
 launch token and matching server instance, and refuses active reviews or other writes.
 It never cancels a review to perform an update. Older boards without the health API must be
@@ -1005,7 +1006,7 @@ The card has its own vendor,
 model, effort and login profile, like the chairman's. Pick the vendor whose pool has room:
 Claude, Codex or Antigravity. There is one searcher and one call, on that vendor only. A new
 searcher, or one moved to another vendor, starts on that vendor's lightest model at low
-effort, since finding and quoting sources needs little reasoning. Each CLI searches with every
+effort, since finding and quoting sources needs little reasoning. For Antigravity, Roundtable prefers an advertised Flash-Lite, then Gemini 4 Hydrogen, then a legacy Flash option. It chooses the low effort variant when the catalogue offers it. Each CLI searches with every
 other tool kept off: Codex turns on only its web search, Claude gets WebSearch as its only
 tool, and Antigravity, whose web search is always on, keeps its other tools denied. An
 Antigravity searcher has the same limited isolation as an Antigravity seat, and its card says
@@ -1332,6 +1333,14 @@ including the first WebSocket retry that Codex leaves out of its events (Roundta
 Codex's retry log): a reply that came after one carries a
 **reconnected ×N** mark on its card, and the count is saved with the attempt, where failure
 details, error logs and the agent state show it. The markdown transcript does not carry it.
+
+**Sign-in during a review.** A rejected AgentLink login raises an alert on the board and in agent status and wait. Open a terminal and run the displayed `agentlink login PROFILE` command. Check the result with `agentlink status PROFILE`. These commands require an AgentLink build with login status support. On an older Claude installation use `claude auth login` in the profile's environment. The affected seat sits out the remaining discussion. Other seats can continue under their own caps. A shared vendor cap still applies across its profiles. On the board, **Enable review notifications** also requests desktop alerts for login failures and questions while the board is open.
+
+Refreshing a saved Antigravity profile confirms sign-in when the provider returns that account's model list. Quota remains unknown. If the model picker or a review check rejects a selection, Roundtable checks the profile's login and shows the command for signing in or inspecting the available models.
+
+**Research and verdict time limits.** Antigravity reports individual search completions. After all observed searches finish, the board shows that the provider is preparing its answer. The overall research deadline still applies. A lower research effort or a longer explicit research limit can help a slow synthesis. Set `options.chairmanTimeoutMs` (30 to 1,800 seconds, in milliseconds) to give the verdict its own deadline. Without that option the chairman inherits `callTimeoutMs`. A failed verdict lists eligible chairman choices in `verdictChoices`. Choose an available ID and optionally pass `chairmanTimeoutMs` with the verdict request. Each attempt uses the saved spending ledger.
+
+A requested chairman gets a fresh window of the selected chairman duration for the whole retry, including any format correction. The board continues to enforce the saved spending caps. When a deadline passes during a long gap in the board’s clock checks, the board and agent status show the gap. Computer sleep, a paused process or a system clock change can cause it. Older saved reviews can show how late the timeout was recorded.
 
 Provider failure **Details** show whether output arrived, the last observed stage, elapsed
 and idle time, and the exit code when available. A timeout after reasoning is evidence that

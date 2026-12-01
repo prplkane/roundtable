@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { makeAcpAdapter, promptUsage, agentLinkBinary, discoverProfile, listProfiles } from '../src/adapters/acp.js';
+import { makeAcpAdapter, promptUsage, agentLinkBinary, discoverProfile, listProfiles, profileLogin } from '../src/adapters/acp.js';
 import { liveChildren, killAll, cleanEnv } from '../src/adapters/spawn.js';
 import { normaliseSeats, normaliseChairman, seatKind } from '../src/seats.js';
 import { ADAPTERS } from '../src/adapters/config.js';
@@ -36,6 +36,26 @@ function setup(t, mode = 'review') {
   return { root, launch, run: makeAcpAdapter(launch), opts: { cwd: root, account: 'synthetic', allowLimitedIsolation: true, timeoutMs: 10000 },
     events: () => readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) };
 }
+
+test('refresh reads profile login separately from discovery and tolerates older AgentLink', async t => {
+  for (const [mode, expected] of [['credentials-present', 'credentials-present'], ['login-required', 'login-required'], ['old-status', 'unknown']]) {
+    const c = setup(t, mode);
+    assert.equal(await profileLogin('synthetic', c.launch), expected);
+    assert.throws(c.events, { code: 'ENOENT' });
+  }
+});
+
+test('a partial ACP answer times out with safe progress and no fabricated usage', async t => {
+  const c = setup(t, 'partial-wait'), updates = [];
+  await assert.rejects(c.run('Synthetic verdict', null, { ...c.opts, timeoutMs: 1400, onProgress: p => updates.push(p) }), e => {
+    assert.equal(e.code, 'TIMEOUT');
+    assert.equal(e.progress.stage, 'reply'); assert.equal(e.progress.outcome, 'timeout');
+    assert.equal(e.progress.responseBytes, 14); assert.equal(e.usage, null);
+    assert.deepEqual(updates.map(p => p.stage), ['started', 'reasoning', 'reply']);
+    assert.doesNotMatch(JSON.stringify([updates, e.progress]), /private thought|partial answer/);
+    return true;
+  });
+});
 
 test('listing profiles returns only usable public identities without opening an ACP session', async (t) => {
   const c = setup(t);
@@ -109,6 +129,7 @@ test('policy faults survive teardown, and a failed open cannot target a previous
     const c = setup(t, mode);
     await assert.rejects(c.run('Synthetic review', null, c.opts), e => {
       assert.equal(e.code, mode === 'auth' ? 'CLI_FAILURE' : 'TOOL_POLICY');
+      if (mode === 'auth') assert.match(e.message, /agentlink login synthetic/);
       assert.equal(e.usage?.input, mode === 'late-tool' ? 980 : undefined);
       return true;
     });
@@ -215,7 +236,40 @@ test('stopping one tagged ACP call cancels it without stopping another', async (
 
 test('ACP reaps a process that ignores input EOF after completing its reply', async (t) => {
   const c = setup(t, 'stubborn');
+  // The default wait covers AgentLink's own cleanup. A short one keeps this test quick.
+  const reply = await makeAcpAdapter({ ...c.launch, exitGraceMs: 300 })('Synthetic review', null, c.opts);
+  assert.match(reply.text, /^STANCE:/);
+  const pid = c.events().find((e) => e.start).pid;
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+});
+
+test('ACP lets a bridge that exits slowly after a completed reply finish its own cleanup', async (t) => {
+  const c = setup(t, 'slow-exit');
   const reply = await c.run('Synthetic review', null, c.opts);
+  assert.match(reply.text, /^STANCE:/);
+  assert.ok(c.events().some((e) => e.exit), 'the bridge exited on its own instead of being killed');
+});
+
+test('a stop during the longer exit wait still ends a stuck process promptly', async (t) => {
+  const c = setup(t, 'stubborn');
+  const stop = new AbortController();
+  const started = Date.now();
+  let timer;
+  t.after(() => clearTimeout(timer));
+  // The fixture replies at once, so the stop lands while the adapter waits for the process to exit.
+  await c.run('Synthetic review', null, { ...c.opts, signal: stop.signal,
+    onProgress: (p) => { if (p.stage === 'reply') timer ??= setTimeout(() => stop.abort(), 400); } }).catch(() => {});
+  assert.ok(Date.now() - started < 6000, 'the default ten-second wait was cut short');
+  const pid = c.events().find((e) => e.start).pid;
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+});
+
+test('the exit wait ends before the caller deadline so a finished reply is not returned late', async (t) => {
+  const c = setup(t, 'stubborn');
+  const started = Date.now(), deadline = started + 4000;
+  const reply = await c.run('Synthetic review', null, { ...c.opts, remainingMs: () => deadline - Date.now() });
+  // Timing under load varies, so only require a wait far shorter than the ten-second default.
+  assert.ok(Date.now() - started < 7000, 'the wait was cut short for the deadline');
   assert.match(reply.text, /^STANCE:/);
   const pid = c.events().find((e) => e.start).pid;
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });

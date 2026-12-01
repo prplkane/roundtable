@@ -2,7 +2,7 @@
 // through `runner`, `gate`, `store` and `emit`.
 //
 //   runner(vendor, prompt, sessionId, opts) -> {text, usage, sessionId, raw}
-//     opts carries {seat, model, effort, timeoutMs}; seat.id is the instance, never shared
+//     opts carries {seat, model, effort, timeoutMs, remainingMs}; seat.id is the instance, never shared
 //   gate({mode, reason, round, ...})         -> {action: 'continue'|'finish'|'stop', message?, source?}
 //   store                                    -> openDebateDir() handle (or a stub)
 //   emit(type, payload)                      -> UI events
@@ -12,11 +12,11 @@
 // reply, reprompt and verdict rows name that attempt and cannot count it twice.
 
 import { validateReply, validateVerdict } from './contract.js';
-import { filterReply } from './seats.js';
+import { filterReply, unavailablePool } from './seats.js';
 import { round0Prompt, roundPrompt, recoveryPrompt, repromptText, chairmanPrompt, statelessPrefix, statelessRoundPrompt, statelessRepromptText, verdictRepromptText } from './prompts.js';
 import { projectRound, projectChairman, budgetCheck, unknownUsageMessage, researchInputTokens, researchEstimate } from './estimate.js';
 import { noteRecord, storedNote } from './notes.js';
-import { safeProgress } from './progress.js';
+import { safeProgress, MIN_CLOCK_GAP_MS } from './progress.js';
 import { researchSettings, researchPrompt, researchSources } from './research.js';
 
 // Failure kinds after which calling the same login again in this debate only fails again
@@ -26,6 +26,64 @@ const POOL_FATAL = new Set(['quota', 'auth', 'missing']);
 // much of the searcher's time limit remains: a whole passing search takes 18-28 s.
 export const SEARCH_RETRY_MIN_MS = 30_000;
 
+// Some systems pause relative timers while asleep. Sample the wall clock while a call is
+// in flight and once at settlement, whichever runs first after waking. Only a gap that
+// straddles this call's first applicable deadline can explain its timeout.
+function watchCallDeadline(start, deadline, now) {
+  const abort = new AbortController();
+  let previous = start, sawGap = false, gapMs = 0;
+  function sample() {
+    const at = now();
+    if (previous < deadline && at - previous >= MIN_CLOCK_GAP_MS) {
+      sawGap = true;
+      if (deadline <= at) gapMs = at - previous;
+    }
+    // A machine can also wake just before the deadline. The adapter's relative timer
+    // may still have its pre-sleep time remaining when the absolute deadline arrives.
+    if (sawGap && at >= deadline && !abort.signal.aborted)
+      abort.abort(Object.assign(new Error('The call deadline expired.'), { code: 'TIMEOUT', kind: 'timeout' }));
+    previous = at;
+    return gapMs;
+  }
+  const timer = setInterval(sample, 5000);
+  timer.unref();
+  return { signal: abort.signal, sample, close: () => clearInterval(timer) };
+}
+
+// Keep both the shared vendor cap and the cap on an individual named login.
+const profiled = (seat, projection) => seat?.account && projection[seat.vendor] ? { ...projection, [`${seat.vendor}@${seat.account}`]: { ...projection[seat.vendor] } } : projection;
+
+const usageUnknown = (usage) => !usage || (usage.tokenCoverage && usage.tokenCoverage.reported < usage.tokenCoverage.of);
+
+// Spend so far per vendor, in the units the budget speaks: tokens (prompt, cache and output
+// together) and the CLI's own dollar figure where it reports one; `costUnknown` when any
+// attempt's cost is not known. Calls in flight count at their reservation.
+function spentByVendor(ledger, reservations = []) {
+  const out = {};
+  const at = (vendor) => (out[vendor] ??= { tokens: 0, cost: 0, costUnknown: false, tokensUnknown: false });
+  // under the vendor, and under `vendor@account` for a seat on a named account (profile budgets)
+  for (const e of ledger) for (const key of e.seat.account ? [e.seat.vendor, `${e.seat.vendor}@${e.seat.account}`] : [e.seat.vendor]) {
+    const v = at(key);
+    if (usageUnknown(e.usage)) v.tokensUnknown = true;
+    if (e.usage) v.tokens += (e.usage.input || 0) + (e.usage.cacheRead || 0) + (e.usage.cacheWrite || 0) + (e.usage.output || 0);
+    const cost = e.usage?.cost ?? e.cost;
+    if (cost == null) v.costUnknown = true; else v.cost += cost;
+  }
+  for (const projection of reservations) for (const [vendor, p] of Object.entries(projection)) {
+    const v = at(vendor);
+    v.tokens += p.tokens || 0;
+    if (p.cost == null) v.costUnknown = true; else v.cost += p.cost;
+  }
+  return out;
+}
+
+function verdictProjection(chairman, baselines, fieldNotes) {
+  return profiled(chairman, projectChairman({ chairman, baselines, researchTokens: researchInputTokens(fieldNotes?.research || []) }));
+}
+
+export function verdictBudget({ ledger, chairman, options, fieldNotes }, baselines) {
+  return budgetCheck(options?.budget, spentByVendor(ledger), verdictProjection(chairman, baselines, fieldNotes));
+}
 
 export const DEFAULTS = {
   critiqueRounds: 1,       // rounds after round 0; deeper reviews are an explicit choice
@@ -72,7 +130,7 @@ export function createDebate({ fieldNotes, seats, chairman, options = {}, runner
     status: 'idle', round: -1, rounds: [], humanNotes: [], initialNotes: [...(resume?.initialNotes || [])], stopReason: null, verdict: null,
     // vendor@account, or vendor@account#group -> { kind, message, resetsAt, group? }: a login, or
     // one limit group of it, that cannot take calls this debate
-    down: {},
+    down: { ...resume?.down },
     seats: seats.map((s, i) => {
       const seat = { ...s, id: s.id || `seat-${i}`, index: i, sessionId: null, mood: s.mood || { preset: 'grill' } };
       // Recorded provider threads can have advanced beyond the saved review, even without a
@@ -174,10 +232,7 @@ export function createDebate({ fieldNotes, seats, chairman, options = {}, runner
   // the failing seat's model draws on; the other groups still answer. A quota failure whose group
   // cannot be told, and a missing login, still take out the whole login.
   const loginKey = (seat) => `${seat.vendor}@${seat.account || ''}`;
-  const downOf = (seat) => {
-    const group = limitGroup(seat);
-    return state.down[loginKey(seat)] || (group && state.down[`${loginKey(seat)}#${group}`]) || null;
-  };
+  const downOf = (seat) => unavailablePool(state.down, seat, limitGroup);
   function markDown(seat, res) {
     const group = res.kind === 'quota' ? limitGroup(seat) : null;
     const key = group ? `${loginKey(seat)}#${group}` : loginKey(seat);
@@ -204,7 +259,8 @@ export function createDebate({ fieldNotes, seats, chairman, options = {}, runner
       // The deadline can pass during a retry delay, after the timer already cancelled the
       // earlier calls. Never dispatch a new call after that one-time cancellation sweep.
       if (expired()) return { ok: false, text: '', usage: { ...EMPTY_USAGE }, reported: false,
-        error: 'the wall clock ran out before the call', kind: 'killed', cancelReason: 'wall-clock', fresh: !resumes || seat.sessionId == null, attemptId: null };
+        ...(synthesisOnly ? { error: 'the chairman time limit ran out before the call', kind: 'timeout', timedOut: true }
+          : { error: 'the wall clock ran out before the call', kind: 'killed', cancelReason: 'wall-clock' }), fresh: !resumes || seat.sessionId == null, attemptId: null };
       const action = retrying || (kind === 'reprompt' ? 're-prompt' : kind);
       const what = ['verdict', 'research', 'search retry'].includes(action) ? action : `${action} of ${isChairman ? 'the chairman' : seat.lens}`;
       if (research) {
@@ -233,7 +289,7 @@ export function createDebate({ fieldNotes, seats, chairman, options = {}, runner
       const attemptId = newId();
       reserved.set(attemptId, projection);
       record({ type: 'attempt-start', attemptId, round, kind, seat: pub(seat), fresh: !resumes || seat.sessionId == null });
-      let res = await callOnce(seat, research ? researchPrompt(research) : prompt, research, searchEnds);
+      let res = await callOnce(seat, research ? researchPrompt(research, Math.max(1, searchEnds - now())) : prompt, research, searchEnds);
       const attempt = { type: 'attempt', attemptId, round, kind, seat: pub(seat), fresh: res.fresh, usage: res.reported ? res.usage : null,
         ...(res.progress ? { progress: res.progress } : {}), ...(res.systemCode ? { systemCode: res.systemCode } : {}),
         // Each attempt keeps its own observed count for usage calibration.
@@ -292,7 +348,9 @@ export function createDebate({ fieldNotes, seats, chairman, options = {}, runner
   // searchEnds: when the searcher's time limit runs out, so a retried search gets only what is left
   async function callOnce(seat, prompt, research, searchEnds) {
     const t0 = now();
-    const cancellation = () => interruptRequested ? 'interrupted' : stopRequested ? 'human' : deadlineHit ? 'wall-clock' : finishRequested && seat.id !== 'chairman' ? 'finish' : null;
+    const timeoutMs = research ? Math.max(1, searchEnds - t0) : seat.id === 'chairman' ? (opts.chairmanTimeoutMs ?? opts.callTimeoutMs) : opts.callTimeoutMs;
+    const callEnds = t0 + timeoutMs;
+    const clock = watchCallDeadline(t0, Math.min(callEnds, deadlineAt), now);
     const cancellationText = (reason) => reason === 'interrupted' ? 'interrupted by server shutdown' : reason === 'human' ? 'stopped by the user' : reason === 'finish' ? 'discussion ended for the verdict' : 'stopped: the wall clock ran out during the call';
     // Stateless: never hand the CLI a session to resume; the prompt is self-contained.
     const sessionId = resumes && !research ? seat.sessionId : null;
@@ -304,44 +362,55 @@ export function createDebate({ fieldNotes, seats, chairman, options = {}, runner
       return { ...EMPTY_USAGE, ...(res.usage || {}), cost: res.usage?.cost ?? res.cost ?? null,
         ...(!res.usage && rawCost != null ? { raw: { cost: rawCost } } : {}), ms: res.usage?.ms ?? res.ms ?? (now() - t0) };
     };
+    let res, failure = false;
     try {
       // prevCost: the session's last cumulative cost reading, so a resumed call is charged only
       // its own part even after a server restart (adapters/common.js).
-      const res = await runner(seat.vendor, prompt, sessionId, { timeoutMs: research ? Math.max(1, searchEnds - now()) : opts.callTimeoutMs,
-        ...(research ? { research } : {}), signal: controller.signal, seat, model: seat.model, effort: seat.effort, allowLimitedIsolation: opts.allowLimitedIsolation === true, acknowledgeTermsRisk: opts.acknowledgeTermsRisk === true,
+      res = await runner(seat.vendor, prompt, sessionId, { timeoutMs,
+        // A reply returned after this is discarded, so an adapter keeps its own cleanup inside it.
+        remainingMs: () => Math.min(callEnds, deadlineAt) - now(),
+        onProgress: research || seat.id === 'chairman' ? (input) => {
+          const progress = safeProgress(input);
+          if (research) { state.research.progress = progress; fire('research', state.research); }
+          else { state.chairmanProgress = progress; fire('chairman-progress', { progress }); }
+        } : undefined,
+        ...(research ? { research } : {}), signal: AbortSignal.any([controller.signal, clock.signal]), seat, model: seat.model, effort: seat.effort, allowLimitedIsolation: opts.allowLimitedIsolation === true, acknowledgeTermsRisk: opts.acknowledgeTermsRisk === true,
         // only a seat in resume memory needs its CLI to save the session for the next round
         providerHistory: opts.providerHistory,
         keepSession: resumes && !research && seat.id !== 'chairman',
         prevCost: sessionId ? seat.lastRawCost : undefined, prevUsage: sessionId ? seat.lastRawUsage : undefined });
-      const usage = accounting(res);
-      if (res.usedTools) {
-        seat.sessionId = null;
-        return { ok: false, text: '', usage, reported: !!res.usage, progress: safeProgress(res.progress), usedTools: true, kind: 'policy', error: 'Provider reported prohibited tool activity. This seat is stopped for the review.', fresh: sessionId == null };
-      }
-      const cancelReason = cancellation();
-      if (cancelReason) return { ok: false, text: '', usage, reported: !!res.usage, progress: safeProgress(res.progress), error: cancellationText(cancelReason), kind: 'killed', cancelReason, fresh: sessionId == null };
-      return { ok: true, text: research ? res.text || '' : filterReply(seat.mood, res.text || ''), usage, reported: !!res.usage, raw: res.raw,
-        ...(research ? { searches: res.research?.searches } : {}), progress: safeProgress(res.progress), fresh: sessionId == null, usedTools: !!res.usedTools };
     } catch (e) {
-      const cancelReason = cancellation();
-      const error = cancelReason ? cancellationText(cancelReason) : e.message;
-      const kind = cancelReason ? 'killed' : e.kind || (e.code === 'TIMEOUT' ? 'timeout' : e.code === 'KILLED' ? 'killed' : 'other');
-      // a failed call can still report what it cost (an error result); keep it in the ledger
-      const usage = accounting(e);
-      if (e.usedTools || e.kind === 'policy') seat.sessionId = null;
-      return { ok: false, text: '', usage, reported: !!e.usage, error, progress: safeProgress(e.progress),
-        ...(research && Number.isInteger(e.research?.searches) && e.research.searches >= 0 && e.research.searches <= 9 ? { searches: e.research.searches } : {}),
-        systemCode: ['TIMEOUT', 'STALL', 'KILLED', 'TOOL_POLICY', 'OUTPUT_LIMIT', 'PROVIDER_PROTOCOL', 'CLI_EXIT', 'CLI_FAILURE', 'ISOLATION_REQUIRED', 'TERMS_ACK_REQUIRED', 'RESEARCH_LIMIT', 'RESEARCH_INVALID', 'ENOENT', 'EACCES', 'EPERM'].includes(e.code) ? e.code : undefined,
-        kind: e.usedTools ? 'policy' : kind, usedTools: !!e.usedTools, cancelReason, resetsAt: e.resetsAt || null, timedOut: !cancelReason && kind === 'timeout', fresh: sessionId == null };
+      res = e;
+      failure = true;
+    } finally { clock.close(); }
+    const gapMs = clock.sample();
+    const common = { usage: accounting(res), reported: !!res.usage, fresh: sessionId == null, progress: safeProgress(res.progress),
+      ...(research && Number.isInteger(res.research?.searches) && res.research.searches >= 0 && res.research.searches <= 9 ? { searches: res.research.searches } : {}) };
+    const systemCode = ['TIMEOUT', 'STALL', 'KILLED', 'TOOL_POLICY', 'OUTPUT_LIMIT', 'PROVIDER_PROTOCOL', 'CLI_EXIT', 'CLI_FAILURE', 'ISOLATION_REQUIRED', 'TERMS_ACK_REQUIRED', 'RESEARCH_LIMIT', 'RESEARCH_INVALID', 'ENOENT', 'EACCES', 'EPERM'].includes(res.code) ? res.code : undefined;
+    if (res.usedTools || res.kind === 'policy') {
+      seat.sessionId = null;
+      return { ...common, ok: false, text: '', kind: 'policy', usedTools: !!res.usedTools, systemCode,
+        error: failure ? res.message : 'Provider reported prohibited tool activity. This seat is stopped for the review.' };
     }
+    const userReason = interruptRequested ? 'interrupted' : stopRequested ? 'human' : finishRequested && seat.id !== 'chairman' ? 'finish' : null;
+    const reviewExpired = expired();
+    const callExpired = (clock.signal.aborted && callEnds < deadlineAt) || (synthesisOnly && reviewExpired);
+    const cancelReason = userReason || (!callExpired && reviewExpired ? 'wall-clock' : null);
+    if (gapMs && !userReason) common.progress = safeProgress({ ...common.progress, elapsedMs: now() - t0, timeoutMs, boardGapMs: gapMs, outcome: callExpired ? 'timeout' : 'cancelled' });
+    if (cancelReason) return { ...common, ok: false, text: '', kind: 'killed', cancelReason, systemCode, error: cancellationText(cancelReason) };
+    if (callExpired) return { ...common, ok: false, text: '', kind: 'timeout', systemCode: 'TIMEOUT', timedOut: true, error: 'The call time limit expired.' };
+    if (failure) {
+      const kind = res.kind || (res.code === 'TIMEOUT' ? 'timeout' : res.code === 'KILLED' ? 'killed' : 'other');
+      return { ...common, ok: false, text: '', error: res.message, kind, systemCode, resetsAt: res.resetsAt || null, timedOut: kind === 'timeout' };
+    }
+    return { ...common, ok: true, text: research ? res.text || '' : filterReply(seat.mood, res.text || ''), raw: res.raw, usedTools: false };
   }
 
-  // A seat on a named account is also projected under `vendor@account`, so a budget on one
-  // AgentLink profile can be checked on its own; the bare vendor key still carries every seat.
-  const profiled = (seat, projection) => seat?.account && projection[seat.vendor] ? { ...projection, [`${seat.vendor}@${seat.account}`]: { ...projection[seat.vendor] } } : projection;
   const oneCall = (seat, round) => profiled(seat, projectRound({ seats: [seat], round, baselines,
     memory: resumes && seat.sessionId != null ? 'resume' : 'stateless', researchTokens: researchInputTokens(fieldNotes.research || []) }));
-  const chairmanCall = (chairman = state.chairman) => profiled(chairman, projectChairman({ chairman, baselines, researchTokens: researchInputTokens(fieldNotes.research || []) }));
+  // Reserve only for calls the engine can actually dispatch, including a fallback chairman.
+  const chairmanCall = (chairman = downOf(state.chairman) ? fallbackChairman(state.chairman) : state.chairman) =>
+    verdictProjection(chairman, baselines, fieldNotes);
 
   // A seat's connection state, as the board shows it: idle, thinking, replied, reprompted,
   // failed, timed-out. Emitted here so the UI only renders.
@@ -506,7 +575,7 @@ export function createDebate({ fieldNotes, seats, chairman, options = {}, runner
     const answer = (await Promise.race([gate(info), atDeadline, interruption])) || { action: 'continue' };
     clearTimeout(timer);
     checkInterrupted();
-    if (answer.reason === 'wall-clock') {
+    if (answer.reason === 'wall-clock' || !stopRequested && answer.action !== 'stop' && expired()) {
       // Gate expiry is final even when the overall deadline timer has not fired yet.
       deadlineHit = true;
       state.status = 'running'; state.stopContext = 'waiting';
@@ -533,7 +602,7 @@ export function createDebate({ fieldNotes, seats, chairman, options = {}, runner
   function fallbackChairman(from) {
     const tried = new Set([`${from.vendor}@${from.account || ''}`]);
     const seat = state.seats.find((s) => !tried.has(`${s.vendor}@${s.account || ''}`) && !downOf(s) && !policyBlocked(s) && (s.vendor !== from.vendor || s.vendor === 'acp'));
-    return seat ? { vendor: seat.vendor, account: seat.account, colour: seat.colour, model: seat.endpoint ? seat.model : undefined, effort: undefined, ...(seat.endpoint ? { endpoint: seat.endpoint, keyEnv: seat.keyEnv } : {}) } : null;
+    return seat ? { vendor: seat.vendor, account: seat.account, colour: seat.colour, model: seat.endpoint || seat.vendor === 'acp' ? seat.model : undefined, effort: seat.vendor === 'acp' ? seat.effort : undefined, ...(seat.endpoint ? { endpoint: seat.endpoint, keyEnv: seat.keyEnv } : {}) } : null;
   }
 
   async function verdict(chair = state.chairman, { fallenFrom = null } = {}) {
@@ -546,6 +615,7 @@ export function createDebate({ fieldNotes, seats, chairman, options = {}, runner
       const next = fallbackChairman(seat);
       if (next) { record({ type: 'chairman-fallback', from: pub(seat), to: next.vendor, reason: downOf(seat).message }); fire('chairman-fallback', { from: pub(seat), to: next.vendor, reason: downOf(seat).message }); return verdict(next, { fallenFrom: seat }); }
     }
+    state.chairmanProgress = null;
     fire('chairman-start', { seat: pub(seat) });
     const prompt = chairmanPrompt({
       fieldNotes,
@@ -564,19 +634,15 @@ export function createDebate({ fieldNotes, seats, chairman, options = {}, runner
     if (res.ok && !v.ok) {
       record({ type: 'reprompt', round: R, seat: pub(seat), errors: v.errors, text: res.text, attemptId: res.attemptId, usedTools: res.usedTools });
       fire('reprompt', { round: R, seat: pub(seat), errors: v.errors, usedTools: res.usedTools, attemptId: res.attemptId });
-      const first = res;
-      let crossing;
-      if (!synthesisOnly && expired()) v = { ok: false, errors: ['the wall clock ran out before the re-prompt'] };
-      else if ((crossing = budgetGate('re-prompt of the chairman', chairmanCall(seat)))) v = { ok: false, errors: [budgetRefusal(crossing, 're-prompt')] };
-      else {
-        // nothing to reformat (not even a recommendation) and no session holding the first prompt:
-        // send the whole prompt again, or the chairman cannot know the question at all
-        const lost = v.errors.some((e) => /missing RECOMMENDATION/.test(e));
-        const context = lost && !resumes ? prompt : null;
-        res = await callSeat(seat, verdictRepromptText({ options: fieldNotes.options, text: first.text, errors: v.errors, context }), R, 'reprompt', chairmanCall(seat), { isChairman: true });
-        v = res.ok ? checkVerdict(res) : { ok: false, errors: [res.error] };
-      }
-      if (!v.ok && !res.ok && res.kind !== 'policy') res = { ...first, ok: true }; // keep the chairman's own text as the diagnostic
+      if (expired()) { skipVerdict('the time limit ran out before the re-prompt', synthesisOnly ? 'timeout' : 'wall-clock'); return; }
+      const crossing = budgetGate('re-prompt of the chairman', chairmanCall(seat));
+      if (crossing) { skipVerdict(budgetRefusal(crossing, 're-prompt'), 'budget'); return; }
+      // If the first reply has no recommendation and there is no session, the correction
+      // needs the question again. Its own failure and spending belong to its own attempt.
+      const lost = v.errors.some((e) => /missing RECOMMENDATION/.test(e));
+      const context = lost && !resumes ? prompt : null;
+      res = await callSeat(seat, verdictRepromptText({ options: fieldNotes.options, text: res.text, errors: v.errors, context }), R, 'reprompt', chairmanCall(seat), { isChairman: true });
+      v = res.ok ? checkVerdict(res) : { ok: false, errors: [res.error] };
     }
     if (stopRequested) { skipVerdict('you stopped the review', 'human'); return; }
     // its login went out on this very call: hand the verdict to another vendor, once
@@ -592,30 +658,6 @@ export function createDebate({ fieldNotes, seats, chairman, options = {}, runner
     record({ type: 'verdict', ...state.verdict });
     store?.writeVerdict?.(text, { decision: fieldNotes.decision, chairman: seat.vendor, rounds: state.rounds.length, stopReason: state.stopReason });
     fire('verdict', state.verdict);
-  }
-
-  const usageUnknown = (usage) => !usage || (usage.tokenCoverage && usage.tokenCoverage.reported < usage.tokenCoverage.of);
-
-  // Spend so far per vendor, in the units the budget speaks: tokens (prompt, cache and output
-  // together) and the CLI's own dollar figure where it reports one; `costUnknown` when any
-  // attempt's cost is not known. Calls in flight count at their reservation.
-  function spentByVendor() {
-    const out = {};
-    const at = (vendor) => (out[vendor] ??= { tokens: 0, cost: 0, costUnknown: false, tokensUnknown: false });
-    // under the vendor, and under `vendor@account` for a seat on a named account (profile budgets)
-    for (const e of ledger) for (const key of e.seat.account ? [e.seat.vendor, `${e.seat.vendor}@${e.seat.account}`] : [e.seat.vendor]) {
-      const v = at(key);
-      if (usageUnknown(e.usage)) v.tokensUnknown = true;
-      if (e.usage) v.tokens += (e.usage.input || 0) + (e.usage.cacheRead || 0) + (e.usage.cacheWrite || 0) + (e.usage.output || 0);
-      const cost = e.usage?.cost ?? e.cost;
-      if (cost == null) v.costUnknown = true; else v.cost += cost;
-    }
-    for (const projection of reserved.values()) for (const [vendor, p] of Object.entries(projection)) {
-      const v = at(vendor);
-      v.tokens += p.tokens || 0;
-      if (p.cost == null) v.costUnknown = true; else v.cost += p.cost;
-    }
-    return out;
   }
 
   // One seat's spend in this review, counted like the vendor budget counts it.
@@ -634,7 +676,7 @@ export function createDebate({ fieldNotes, seats, chairman, options = {}, runner
   // null when the next call fits every cap; otherwise the crossing, recorded and emitted.
   function budgetGate(what, next) {
     if (!Object.keys(opts.budget || {}).length) return null;
-    const crossing = budgetCheck(opts.budget, spentByVendor(), next);
+    const crossing = budgetCheck(opts.budget, spentByVendor(ledger, reserved.values()), next);
     if (!crossing) return null;
     const info = { ...crossing, what };
     record({ type: 'budget', ...info });
@@ -698,6 +740,7 @@ export function createDebate({ fieldNotes, seats, chairman, options = {}, runner
           const checked = await verifySources(sources, opts.research, signal);
           checkInterrupted();
           signal.throwIfAborted();
+          if (expired() || now() >= researchDeadline) throw new DOMException('The time limit expired while checking sources.', 'TimeoutError');
           sources = checked.sources.map(source => ({ ...source, gatheredAt }));
           verification = checked.verification;
           if (!sources.length) throw new Error('No cited page supplied usable evidence within the requested source scope.');
@@ -715,7 +758,7 @@ export function createDebate({ fieldNotes, seats, chairman, options = {}, runner
         result = { ...result, ok: false, kind, error: e.message };
       }
     }
-    state.research = { status: 'failed', error: result.error, errorKind: result.kind, ...(verification ? { verification } : {}), attemptId: result.attemptId, progress: result.progress, searches };
+    state.research = { status: 'failed', error: result.error, errorKind: result.kind, ...(result.cancelReason ? { cancelReason: result.cancelReason } : {}), ...(verification ? { verification } : {}), attemptId: result.attemptId, progress: result.progress, searches };
     record({ type: 'research', ...state.research }); fire('research', state.research);
     state.stopReason = stopRequested ? 'human' : expired() ? 'wall-clock' : 'research-failed';
     return false;
@@ -724,7 +767,8 @@ export function createDebate({ fieldNotes, seats, chairman, options = {}, runner
   async function run() {
     state.status = 'running';
     state.startedAt = now();
-    deadlineAt = resume?.deadlineAt ?? state.startedAt + opts.wallClockMs;
+    deadlineAt = synthesisOnly ? state.startedAt + (opts.chairmanTimeoutMs ?? opts.callTimeoutMs)
+      : resume?.deadlineAt ?? state.startedAt + opts.wallClockMs;
     state.deadlineAt = deadlineAt;
     // At the deadline the calls in flight are stopped; each fails for its round.
     const deadlineTimer = setTimeout(() => { deadlineHit = true; if (state.status !== 'done') { controller.abort(); cancel('wall-clock'); } }, Math.max(0, deadlineAt - now()));
@@ -782,7 +826,7 @@ export function createDebate({ fieldNotes, seats, chairman, options = {}, runner
       for (let round = from; researchReady && !carried && round <= maxRound; round++) {
         if (expired()) { state.stopReason = 'wall-clock'; break; }
         // A round is admitted only if the verdict after it is still affordable.
-        const over = budgetGate(`round ${round}`, sumProjections(...state.seats.map((seat) => oneCall(seat, round)), chairmanCall()));
+        const over = budgetGate(`round ${round}`, sumProjections(...state.seats.filter((seat) => !downOf(seat) && !policyBlocked(seat)).map((seat) => oneCall(seat, round)), chairmanCall()));
         if (over) { state.stopReason = 'budget'; break; }
         await runRound(round);
         if (stopRequested) { state.stopReason = 'human'; break; }

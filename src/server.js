@@ -8,26 +8,26 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { adapters, ADAPTERS, quotaReaders, poolsByAccount } from './adapters/index.js';
 import { checkEphemeralCli } from './adapters/common.js';
-import { agentLinkBinary, discoverProfile, inspectProfileSession, listProfiles } from './adapters/acp.js';
+import { agentLinkBinary, discoverProfile, inspectProfileSession, listProfiles, profileLogin } from './adapters/acp.js';
 import { profileHome, killAll, liveChildren, resolveBinary, runProcess, cleanEnv } from './adapters/spawn.js';
 import { checkPool, STATUS, endpointLamp, createPreflightCache } from './preflight.js';
 import { retired, quotaGroup } from './adapters/models.js';
 import { vendorCatalogue } from './adapters/catalogue.js';
 import { createDebate, DEFAULTS } from './engine.js';
 import { verifyResearchSources } from './source-check.js';
-import { normaliseSeats, normaliseChairman, MOODS, COLOURS, poolKey, poolVendor, poolAccount, lightestModel, PROFILE_PROVIDERS, routeReviewProfiles } from './seats.js';
+import { normaliseSeats, normaliseChairman, MOODS, COLOURS, poolKey, poolVendor, poolAccount, lightestModel, PROFILE_PROVIDERS, routeReviewProfiles, unavailablePool } from './seats.js';
 import { slugFor, openDebateDir, rebuildDebate } from './store.js';
 import { exportDebate, validateTarget, decisionRecord } from './export.js';
 import { rollup, hasUsableRound } from './engine.js';
 import { roundDeltas, updateCalibration, migrateCalibration, CALIBRATION_VERSION, project } from './estimate.js';
 import { fakeRunner, fakeQuota } from './fake.js';
-import { validateDebateRequest, validateMessage, validateAccept, BODY_LIMIT } from './validate.js';
+import { validateDebateRequest, validateMessage, validateAccept, BODY_LIMIT, LIMITS } from './validate.js';
 import { createDiagnostics, diagnosticAction, validateBrowserDiagnostics } from './diagnostics.js';
 import { answerMessage } from './review-view.js';
 import { createSettingsStore } from './settings.js';
 import { createTermsRecord, termsRefusal } from './terms.js';
 import { noteRecord, storedNote } from './notes.js';
-import { reviewSnapshot, clock } from './snapshot.js';
+import { reviewSnapshot, verdictBlock, verdictCandidates, clock } from './snapshot.js';
 import { pickFolder } from './folder-picker.js';
 import { dataDirectory, legacyHistory, acquireDataLock, checkedHistoryPath, removeHistory, createUsageStore, createHistoryIndex } from './history.js';
 import { VERSION } from './version.js';
@@ -284,7 +284,7 @@ async function resumeDebate(d, body = {}) {
   const rb = d.rebuilt;
   if (!FAKE && rb.options?.providerHistory === 'require-ephemeral') {
     // Recovery reuses saved evidence and never launches the searcher again.
-    await checkProviderSessions([...rb.seats, rb.chairman], rb.options.providerHistory);
+    await checkProviderSessions([...rb.seats, rb.chairman].filter(s => s && !unavailablePool(rb.down, s, limitGroupFor)), rb.options.providerHistory);
     if (!d.interrupted || debates.get(d.slug) !== d) throw new Error('This review changed while checking provider sessions. Refresh its status.');
   }
   prepareTranscript(d);
@@ -297,7 +297,7 @@ async function resumeDebate(d, body = {}) {
     push(d, row);
   }
   d.interrupted = false;
-  attachEngine(d, { fieldNotes: rb.fieldNotes, seats: rb.seats, chairman: rb.chairman, options: { ...DEFAULTS, ...(rb.options || {}) }, resume: { rounds: rb.rounds, humanNotes: rb.humanNotes, initialNotes: rb.initialNotes, ledger: rb.ledger, policyFailures: rb.policyFailures, research: rb.research, deadlineAt: rb.deadlineAt } });
+  attachEngine(d, { fieldNotes: rb.fieldNotes, seats: rb.seats, chairman: rb.chairman, options: { ...DEFAULTS, ...(rb.options || {}) }, resume: { rounds: rb.rounds, humanNotes: rb.humanNotes, initialNotes: rb.initialNotes, ledger: rb.ledger, policyFailures: rb.policyFailures, down: rb.down, research: rb.research, deadlineAt: rb.deadlineAt } });
   console.log(`[${d.slug}] resumed from round ${rb.nextRound}`);
 }
 
@@ -354,8 +354,13 @@ async function preflight(keys, { refresh = false, fresh = false, endpoints = {} 
           const setup = Object.hasOwn(PROFILE_PROVIDERS, account) ? ` Run agentlink add ${account} --provider ${PROFILE_PROVIDERS[account]}.` : ' Choose a saved profile.';
           return { key, vendor, account, installed: true, loggedIn: null, quota: null, state: 'danger', kind: 'missing', note: `AgentLink profile "${account}" is missing.${setup}` };
         }
+        const auth = inventory && !inventory.error && account ? await profileLogin(account) : 'unknown';
+        if (auth === 'login-required') return { key, vendor, account, installed: true, loggedIn: false, quota: null, state: 'danger', kind: 'auth',
+          note: `Login required. Run agentlink login ${account} in a terminal, then refresh status.` };
+        if (auth === 'access-verified') return { key, vendor, account, installed: true, loggedIn: true, quota: null, state: 'ok', kind: null,
+          note: 'Antigravity returned the models available to this account. Quota is unknown.' };
         return { key, vendor, account, installed: true, loggedIn: null, quota: null, state: 'warn', kind: 'unknown',
-          note: !account ? 'Choose a saved AgentLink profile' : inventory?.error || (inventory ? 'Saved AgentLink profile. Sign-in and quota are unverified.' : 'Refresh status to check this AgentLink profile.') };
+          note: !account ? 'Choose a saved AgentLink profile' : inventory?.error || (inventory ? (auth === 'credentials-present' ? 'Local credentials present. Provider access and quota are unverified.' : 'Saved AgentLink profile. Sign-in and quota are unverified.') : 'Refresh status to check this AgentLink profile.') };
       } catch (e) { return { key, vendor, account, installed: false, loggedIn: null, quota: null, state: 'danger', kind: 'missing', note: e.message }; }
     }
     if (ADAPTERS[vendor].kind === 'api') {
@@ -430,10 +435,24 @@ async function synthesizeDebate(d, body = {}) {
   if (rb.synthesis === 'done') throw new Error('This debate already has its verdict.');
   if (!hasUsableRound(rb.rounds, rb.seats.length)) throw new Error('No usable replies were collected. Start a new review before requesting a verdict.');
   let chairman = rb.chairman;
+  if (body.choice != null) {
+    if (body.chairman) throw new Error('Specify either a saved chairman choice or a chairman configuration.');
+    chairman = verdictCandidates(rb).find(([id]) => id === body.choice)?.[1];
+    if (!chairman) throw new Error('Choose a chairman from the current verdictChoices.');
+  }
   if (body.chairman) {
     for (const k of ['vendor', 'model', 'effort', 'account', 'keyEnv', 'endpoint']) if (body.chairman[k] != null && (typeof body.chairman[k] !== 'string' || body.chairman[k].length > (k === 'endpoint' ? 500 : 200))) throw new Error(`chairman ${k}: text of at most ${k === 'endpoint' ? 500 : 200} characters`);
     chairman = normaliseChairman(body.chairman, { vendors: ADAPTERS, efforts: effortsByVendor(), models: modelsByVendor() });
     if (!chairman) throw new Error('chairman vendor: one of ' + Object.keys(ADAPTERS).join(', '));
+  }
+  chairman ??= rb.seats[0];
+  const blocked = verdictBlock(rb, chairman, baselines, limitGroupFor);
+  if (blocked) throw new Error(blocked);
+  const options = { ...DEFAULTS, ...rb.options };
+  if (body.chairmanTimeoutMs != null) {
+    const [min, max] = LIMITS.chairmanTimeoutMs;
+    if (!Number.isInteger(body.chairmanTimeoutMs) || body.chairmanTimeoutMs < min || body.chairmanTimeoutMs > max) throw new Error(`Chairman timeout must be ${min} to ${max} milliseconds.`);
+    options.chairmanTimeoutMs = body.chairmanTimeoutMs;
   }
   if (!FAKE && rb.options?.providerHistory === 'require-ephemeral') {
     await checkProviderSessions([chairman], rb.options.providerHistory);
@@ -442,8 +461,8 @@ async function synthesizeDebate(d, body = {}) {
   prepareTranscript(d);
   d.synthesizing = true;
   d.finished = false;
-  attachEngine(d, { fieldNotes: rb.fieldNotes, seats: rb.seats, chairman, options: { ...DEFAULTS, ...(rb.options || {}) }, synthesisOnly: true,
-    resume: { rounds: rb.rounds, humanNotes: rb.humanNotes, initialNotes: rb.initialNotes, ledger: rb.ledger, policyFailures: rb.policyFailures, research: rb.research, stopReason: rb.stopReason } });
+  attachEngine(d, { fieldNotes: rb.fieldNotes, seats: rb.seats, chairman, options, synthesisOnly: true,
+    resume: { rounds: rb.rounds, humanNotes: rb.humanNotes, initialNotes: rb.initialNotes, ledger: rb.ledger, policyFailures: rb.policyFailures, down: rb.down, research: rb.research, stopReason: rb.stopReason } });
   console.log(`[${d.slug}] writing the verdict`);
 }
 
@@ -453,6 +472,7 @@ async function synthesizeDebate(d, body = {}) {
 // comes in groups of windows per model, and a claude reply's own figure stands in when a read fails.
 const quota = {}; // pool key -> { windows, plan, at, groups? }
 const readers = FAKE ? { claude: async () => fakeQuota('claude'), codex: async () => fakeQuota('codex'), agy: async () => fakeQuota('agy') } : quotaReaders;
+const limitGroupFor = (seat) => quotaGroup(quota[keyOf(seat.vendor, seat.account)]?.groups, seat.model);
 const keyOf = (vendor, account) => poolKey(vendor, account, poolsByAccount(ADAPTERS[vendor]));
 // A vendor whose CLI is not on PATH gets no quota read and no startup line: a CLI that is not
 // here is not a failed read. Demo mode seats every vendor with scripted replies.
@@ -562,12 +582,25 @@ async function checkProviderSessions(participants, mode) {
   }
   await Promise.all([...direct].map(adapter => checkEphemeralCli(adapter)));
   await Promise.all([...checks.values()].map(async ({ account, model, efforts }) => {
-    const cat = await inspectProfileSession(account, model, {}, mode === 'require-ephemeral' ? mode : 'prefer-ephemeral');
+    const cat = await readProfileChoices(account, () => inspectProfileSession(account, model, {}, mode === 'require-ephemeral' ? mode : 'prefer-ephemeral'));
     if (model && !cat.models.some((m) => m.id === model)) throw new Error(`AgentLink profile ${account} no longer offers model ${model}. Refresh profile models or choose the profile default.`);
     for (const effort of efforts) {
       if (!cat.efforts.includes(effort)) throw new Error(`AgentLink profile ${account} does not offer effort ${effort} for ${model || 'its default model'}. Refresh profile models.`);
     }
   }));
+}
+
+// A catalogue or setup check has sent no review prompt. Use the profile's own login
+// probe to explain a rejected selection, keeping raw bridge errors out of client replies.
+async function readProfileChoices(account, load) {
+  try { return await load(); }
+  catch (error) {
+    if (error.status || !['CLI_FAILURE', 'ACP_UNSUPPORTED'].includes(error.code)) throw error;
+    const signIn = error.kind === 'auth' || await profileLogin(account) === 'login-required';
+    const message = signIn ? `AgentLink profile ${account} needs sign-in. Run agentlink login ${account} in a terminal, then retry.`
+      : `AgentLink could not confirm the model choices for ${account}. Check agentlink status ${account} and agentlink models ${account} before retrying.`;
+    throw Object.assign(new Error(message, { cause: error }), { status: 400, code: error.code, kind: signIn ? 'auth' : error.kind });
+  }
 }
 
 // The searcher runs on its own settings, checked like the chairman's. A request that names none
@@ -635,7 +668,7 @@ function attachEngine(d, { fieldNotes, seats, chairman, options, resume = null, 
       cwd: store.seatDir(opts.seat?.id || 'chairman'), home: opts.seat?.account && ADAPTERS[vendor].home ? profileHome(vendor, opts.seat.account) : null,
       account: opts.seat?.account, signal: opts.signal,
       endpoint: opts.seat?.endpoint ? { url: opts.seat.endpoint, keyEnv: opts.seat.keyEnv || null } : null, // an API seat: where to send the round
-      timeoutMs: opts.timeoutMs, prevCost: opts.prevCost, prevUsage: opts.prevUsage, model: opts.model || undefined, effort: opts.effort || undefined, tag: d.slug,
+      timeoutMs: opts.timeoutMs, remainingMs: opts.remainingMs, onProgress: opts.onProgress, prevCost: opts.prevCost, prevUsage: opts.prevUsage, model: opts.model || undefined, effort: opts.effort || undefined, tag: d.slug,
       allowLimitedIsolation: opts.allowLimitedIsolation,
       acknowledgeTermsRisk: opts.acknowledgeTermsRisk === true || termsRecord.acknowledged(vendor),
       research: opts.research,
@@ -668,7 +701,7 @@ function attachEngine(d, { fieldNotes, seats, chairman, options, resume = null, 
     verifySources: FAKE ? undefined : verifyResearchSources,
     // agy: the limit group a seat's model draws on, from the latest quota read, so a used-up
     // group benches only its own seats; null for a vendor with one set of limits
-    limitGroup: (seat) => quotaGroup(quota[keyOf(seat.vendor, seat.account)]?.groups, seat.model),
+    limitGroup: limitGroupFor,
     cancel: (reason) => { const n = killAll(d.slug); if (n) console.log(`[${d.slug}] ${reason === 'human' ? 'stop' : reason === 'finish' ? 'finish discussion' : reason === 'interrupted' ? 'server shutdown' : reason === 'error' ? 'engine error' : 'wall clock'}: cancelled ${n} call${n === 1 ? '' : 's'}`); },
     emit: (type, payload) => {
       // run() rejects with the original Error after emitting this. Its catch below logs a
@@ -873,12 +906,18 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       if (FAKE) throw new Error('Profile discovery is available in live mode.');
       if (body.allowLimitedIsolation !== true) throw new Error('Select a trusted AgentLink profile and accept limited isolation to read its models.');
-      return json(res, 200, await discoverProfile(body.account, body.model));
+      return json(res, 200, await readProfileChoices(body.account, () => discoverProfile(body.account, body.model)));
     }
     if (req.method === 'POST' && p === '/api/preview') {
       const body = await reviewConnections(await readBody(req));
       const plan = await prepareDebate(body, { board: fromBoard(req) });
       return json(res, 200, { valid: true, mode: FAKE ? 'demo' : 'live',
+        ...(plan.options.research ? { researchPlan: {
+          transport: 'cli', vendor: plan.options.research.vendor, model: plan.options.research.model, effort: plan.options.research.effort,
+          maxSearches: plan.options.research.maxSearches, timeoutMs: plan.options.research.timeoutMs,
+          note: 'This limit covers web searches, the final source bundle and source checks.',
+        } } : {}),
+        budgetKeys: [...new Set([...plan.seats, plan.chairman, plan.options.research].filter(Boolean).map((s) => s.account ? s.vendor + '@' + s.account : s.vendor))],
         plannedCalls: plan.seats.length * (plan.options.critiqueRounds + 1) + 1 + (plan.options.research ? 1 : 0),
         projection: project({ seats: plan.seats, chairman: plan.chairman || (plan.seats[0].vendor === 'acp' ? plan.seats[0] : { vendor: plan.seats[0].vendor }), critiqueRounds: plan.options.critiqueRounds, memory: plan.options.memory, research: plan.options.research, baselines }),
         note: 'Estimate before retries. Checking does not start a review or call a model.' });
@@ -909,7 +948,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       if (!d) return requestError(res, 404, 'This review was not found on this server. Return to Debates and choose an existing review.', diagnosticAction(p));
-      if (m[2] === 'state' && req.method === 'GET') return json(res, 200, reviewSnapshot(d));
+      if (m[2] === 'state' && req.method === 'GET') return json(res, 200, reviewSnapshot(d, baselines, limitGroupFor));
       if (m[2] === 'events') {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
         res.flushHeaders(); // let an up-to-date browser reconnect even when there is nothing to replay

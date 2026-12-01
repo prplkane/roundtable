@@ -6,7 +6,7 @@ import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { VERSION } from './version.js';
+import { VERSION, clientReloadHint } from './version.js';
 import { localClient } from './local-http.js';
 
 export const LOCAL_API_VERSION = 2;
@@ -37,7 +37,7 @@ export async function inspectServer(config, { signal, allowOlder = false } = {})
   if (body.mode !== (config.fake ? 'demo' : 'live')) throw new Error('The selected port is not a Roundtable server in the expected mode. Check --port and --fake.');
   const expectedDir = config.dataDir ?? process.env.ROUNDTABLE_DEBATES_DIR;
   if (expectedDir && await canonical(body.dataDir) !== await canonical(expectedDir)) throw new Error('The selected port uses a different data directory than ROUNDTABLE_DEBATES_DIR. Select its port or stop that board before using this directory. No review was started.');
-  if (!allowOlder && body.version !== VERSION) throw new Error(`The running board is version ${body.version}; this installation is ${VERSION}. When reviews are finished, run roundtable server restart --port ${config.port}${config.fake ? ' --fake' : ''}, then retry.`);
+  if (!allowOlder && body.version !== VERSION) throw new Error(clientReloadHint() || `The running board is version ${body.version}; this installation is ${VERSION}. When reviews are finished, run roundtable server restart --port ${config.port}${config.fake ? ' --fake' : ''}, then retry.`);
   if (body.shuttingDown) throw transient('The local board is shutting down.');
   return body;
 }

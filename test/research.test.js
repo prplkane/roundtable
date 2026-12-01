@@ -388,9 +388,17 @@ test('Antigravity retains completed model-step lower bounds and replaces them wi
     assert.equal(result.usage.tokenCoverage, undefined);
     process.env.FAKE_SLEEP = '8000';
     for (const code of ['RESEARCH_LIMIT', 'TIMEOUT']) {
+      const updates = [];
       process.env.FAKE_PRELUDE = [...base, ...(code === 'RESEARCH_LIMIT' ? [agyStep(3, 'search_web')] : [])].join('\n') + '\n';
-      await assert.rejects(run('Question', null, { ...opts, timeoutMs: code === 'TIMEOUT' ? 1600 : 5000 }), e => {
+      await assert.rejects(run('Question', null, { ...opts, onProgress: p => updates.push(p), timeoutMs: code === 'TIMEOUT' ? 1600 : 5000 }), e => {
         assert.equal(e.code, code);
+        if (code === 'TIMEOUT') {
+          assert.equal(e.progress.stage, 'awaiting-answer');
+          assert.equal(e.progress.completedSearches, 1);
+          assert.equal(e.progress.searches, 1);
+          assert.equal(updates.at(-1).stage, 'awaiting-answer');
+          assert.doesNotMatch(JSON.stringify(updates), /synthetic public query/);
+        }
         assert.deepEqual(e.usage.tokenCoverage, { reported: 0, of: 1 });
         assert.equal(e.usage.modelSteps, 2);
         assert.equal(e.usage.input, 20);

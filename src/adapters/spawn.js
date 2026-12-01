@@ -71,21 +71,26 @@ export function registerCall(tag = null) {
 // whose provider keeps the connection busy while producing nothing (the CLI's own idle limit
 // then never fires). progressAt: when the caller last saw progress (the adapter leaves out a
 // CLI's reconnect notices); without it, any output counts. 0: no such limit.
-export function runProcess({ file, prefix }, args, { stdin = null, cwd, timeoutMs = 300_000, env, tag = null, onStdout, completionGraceMs = null, maxOutputBytes = 8 * 1024 * 1024, stallMs = 0, progressAt = null } = {}) {
+export function runProcess({ file, prefix }, args, { stdin = null, cwd, timeoutMs = 300_000, env, tag = null, signal, onStdout, completionGraceMs = null, maxOutputBytes = 8 * 1024 * 1024, stallMs = 0, progressAt = null } = {}) {
   return new Promise((resolve, reject) => {
+    const abortError = () => signal?.reason?.code === 'TIMEOUT'
+      ? Object.assign(new Error('The call deadline expired.'), { code: 'TIMEOUT' })
+      : Object.assign(new Error('The call was cancelled.'), { code: 'KILLED' });
+    if (signal?.aborted) return reject(abortError());
     const t0 = Date.now();
     const child = spawn(file, [...prefix, ...args], { cwd, env, windowsHide: true, detached: !WIN, stdio: ['pipe', 'pipe', 'pipe'] });
     let out = '', err = '', done = false, outputBytes = 0, stdoutBytes = 0, stderrBytes = 0, firstOutputMs, lastOutputAt = t0;
     let completed = false, completionTimer, stallTimer;
     const progress = (outcome, exitCode) => safeProgress({ elapsedMs: Date.now() - t0, timeoutMs, stdoutBytes, stderrBytes,
       firstOutputMs, idleMs: Date.now() - lastOutputAt, outcome, exitCode });
-    const finish = (fn) => { if (done) return; done = true; clearTimeout(timer); clearTimeout(completionTimer); clearInterval(stallTimer); live.delete(child); fn(); };
+    const finish = (fn) => { if (done) return; done = true; clearTimeout(timer); clearTimeout(completionTimer); clearInterval(stallTimer); signal?.removeEventListener('abort', onAbort); live.delete(child); fn(); };
     live.set(child, { tag, onKill: () => finish(() => reject(Object.assign(new Error('killed: the debate was stopped or the server shut down'), { code: 'KILLED', stdout: out, stderr: err, ms: Date.now() - t0, progress: progress('cancelled') }))) });
     const stop = (e) => finish(() => {
-      const metadata = progress(e.code === 'TOOL_POLICY' ? 'policy' : e.code === 'OUTPUT_LIMIT' ? 'output-limit' : e.code === 'CLI_FAILURE' ? 'provider-error' : e.code === 'STALL' ? 'timeout' : 'protocol');
+      const metadata = progress(e.code === 'TOOL_POLICY' ? 'policy' : e.code === 'OUTPUT_LIMIT' ? 'output-limit' : e.code === 'CLI_FAILURE' ? 'provider-error' : ['STALL', 'TIMEOUT'].includes(e.code) ? 'timeout' : e.code === 'KILLED' ? 'cancelled' : 'protocol');
       killTree(child);
       reject(Object.assign(e, { stdout: out, stderr: err, ms: metadata.elapsedMs, progress: metadata }));
     });
+    const onAbort = () => stop(abortError());
     const receive = (d, stdout) => {
       if (done) return;
       outputBytes += Buffer.byteLength(d);
@@ -121,6 +126,7 @@ export function runProcess({ file, prefix }, args, { stdin = null, cwd, timeoutM
     }, Math.min(1000, stallMs));
     child.on('error', (e) => finish(() => reject(Object.assign(e, { stdout: out, stderr: err, ms: Date.now() - t0, progress: progress('spawn-error') }))));
     child.on('close', (code) => finish(() => resolve({ stdout: out, stderr: err, code, ms: Date.now() - t0, progress: progress('exited', code) })));
+    signal?.addEventListener('abort', onAbort, { once: true });
     child.stdin.on('error', () => {}); // CLI may exit before reading stdin
     child.stdin.end(stdin ?? '');
   });

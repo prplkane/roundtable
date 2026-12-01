@@ -1,7 +1,7 @@
 import { DEFAULT_SEARCHER, defaultSearchLimit, verificationNote } from '/src/research.js';
 import { rollup, hasUsableRound, positions } from '/src/engine.js';
 import { optionLabel } from '/src/contract.js';
-import { poolKey, poolVendor, poolAccount, hostKey, seatKind, PROFILE_PROVIDERS, providerProfile, profileChoicesFor, nextSeatLens, fillMissingSeatLenses, seatSetupIssue, hiddenMood, lightestModel, keyEnvName, HIDDEN_MOODS } from '/src/seats.js';
+import { poolKey, poolVendor, poolAccount, hostKey, seatKind, PROFILE_PROVIDERS, loginAlert, providerProfile, profileChoicesFor, nextSeatLens, fillMissingSeatLenses, seatSetupIssue, hiddenMood, lightestModel, keyEnvName, HIDDEN_MOODS } from '/src/seats.js';
 import { avatar } from '/ui/avatars.js';
 import { agyFamily, agySelection, modelsByCapability, retired, quotaWindows, quotaGroup, modelEfforts } from '/src/adapters/models.js';
 import { project, projectedWindows, unknownUsageMessage } from '/src/estimate.js';
@@ -14,7 +14,7 @@ import { scanMarkup, startScan, stopScan } from '/ui/scan.js';
 import { icon } from '/ui/icons.js';
 import { loaderMarkup } from '/ui/loader.js';
 import { noteRecord, noteLabel } from '/src/notes.js';
-import { progressText, providerHistoryText } from '/src/progress.js';
+import { progressText, providerHistoryText, deadlineExplanation, researchTimeoutHint } from '/src/progress.js';
 import { unlock as unlockSound, setSound, soundEnabled, playCue } from '/ui/sound.js';
 import { providerWarning, groupQuestions, answerMessage, stopExplanation, cancellationReason, remainingWindow, argumentHtml, ceremonyOutcome, verdictView, verdictResultText, verdictHeadline, defaultSearchQuery } from '/src/review-view.js';
 
@@ -279,7 +279,7 @@ async function setup() {
   $('seat-setup-note').hidden = !setupNote;
   $('seat-setup-note').textContent = setupNote;
   for (const [key, id, scale, min, max] of [
-    ['critiqueRounds', 'critique-rounds', 1, 0, 8], ['autoContinueMs', 'auto', 1000, 100, 600_000], ['questionWaitMs', 'question-wait', 1000, 100, 600_000], ['wallClockMs', 'wall', 60_000, 60_000, 10_800_000],
+    ['critiqueRounds', 'critique-rounds', 1, 0, 8], ['autoContinueMs', 'auto', 1000, 100, 600_000], ['questionWaitMs', 'question-wait', 1000, 100, 600_000], ['wallClockMs', 'wall', 60_000, 60_000, 10_800_000], ['chairmanTimeoutMs', 'chair-time', 1000, 30000, 1800000],
   ]) {
     const value = settings.options?.[key];
     if (Number.isInteger(value) && value >= min && value <= max) $(id).value = value / scale;
@@ -1164,7 +1164,7 @@ async function start() {
   const body = {
     fieldNotes, seats: draftSeats(),
     chairman: draftChairman(),
-    options: { critiqueRounds: Number($('critique-rounds').value), autoContinueMs: Number($('auto').value) * 1000, questionWaitMs: Number($('question-wait').value) * 1000, wallClockMs: Number($('wall').value) * 60000, memory: $('memory').value, providerHistory: $('provider-history-mode').value, unattended: $('unattended').checked, allowLimitedIsolation: isolationAccepted(), acknowledgeTermsRisk: termsAccepted(), budget: budgetBody(),
+    options: { ...($('chair-time').value ? { chairmanTimeoutMs: Number($('chair-time').value) * 1000 } : {}), critiqueRounds: Number($('critique-rounds').value), autoContinueMs: Number($('auto').value) * 1000, questionWaitMs: Number($('question-wait').value) * 1000, wallClockMs: Number($('wall').value) * 60000, memory: $('memory').value, providerHistory: $('provider-history-mode').value, unattended: $('unattended').checked, allowLimitedIsolation: isolationAccepted(), acknowledgeTermsRisk: termsAccepted(), budget: budgetBody(),
       ...(searcherOn() ? { research: { vendor: $('searcher-vendor').value, query: $('research-query').value.trim(), maxSearches: Number($('research-searches').value), timeoutMs: Number($('research-time').value) * 1000,
         sourceScopes: $('research-scopes').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean),
         model: $('searcher-model').value.trim(), effort: $('searcher-effort').value, account: searcherAccount() } } : {}) },
@@ -1322,7 +1322,45 @@ $('delete-history-confirm').addEventListener('click', async () => {
   }
 });
 
+function notificationControl() {
+  const button = $('review-notifications');
+  button.hidden = !('Notification' in window);
+  if (button.hidden) return;
+  button.disabled = Notification.permission !== 'default';
+  button.textContent = Notification.permission === 'granted' ? 'Review notifications enabled'
+    : Notification.permission === 'denied' ? 'Review notifications blocked by browser' : 'Enable review notifications';
+}
+$('review-notifications').addEventListener('click', async () => {
+  try { await Notification.requestPermission(); notificationControl(); }
+  catch { $('review-notifications').textContent = 'Desktop notifications unavailable'; }
+});
+function notifyReview(event) {
+  if (event.replayed || !('Notification' in window) || Notification.permission !== 'granted') return;
+  const login = event.type === 'pool-down' && !Object.hasOwn(S.down, event.key) && loginAlert(event);
+  const question = event.type === 'gate' && S.gate?.round !== event.round && event.questions?.length;
+  if (!login && !question) return;
+  const title = login ? 'Roundtable needs a provider login' : 'Roundtable has a question';
+  const body = login ? 'Open the board for the sign-in command.' : 'Open the board to answer before the window closes.';
+  try {
+    const notice = new Notification(title, { body, tag: S.slug + (login ? ':login:' + login.profile : ':question:' + event.round) });
+    notice.onclick = () => { window.focus(); notice.close(); };
+  } catch { /* The board still shows the action when the platform rejects notifications. */ }
+}
+
+async function loadVerdictChoices() {
+  const slug = S.slug, revision = viewRevision;
+  try {
+    const state = await requestJson('/api/debates/' + slug + '/state');
+    if (revision !== viewRevision || S.slug !== slug || S.status !== 'done') return;
+    S.verdictChoices = state.verdictChoices || [];
+    S.retryTimeout ??= String((state.chairmanTimeoutMs || 300000) / 1000);
+    S.choicesError = false;
+  } catch { if (revision !== viewRevision || S.slug !== slug) return; S.choicesError = true; }
+  renderGate();
+}
+
 function openBoard(slug) {
+  notificationControl();
   resetBoard({ clearDrafts: true });
   S.slug = slug;
   $('setup').hidden = true; $('board').hidden = false; $('humanbar').hidden = false; $('nav-debates').hidden = false;
@@ -1346,7 +1384,7 @@ function openBoard(slug) {
 function resetBoard({ clearDrafts = false } = {}) {
   replyReveals.clear();
   Object.assign(S, { seats: [], fieldNotes: null, rows: [], rounds: [], opened: new Set(), roundOpen: {}, openDetails: new Set(), humanNotes: [], initialNotes: [], gate: null, deadline: null, held: false, verdict: null, status: 'idle', startedAt: null, stopReason: null, pending: new Set(), chairman: null, configuredChairman: null, interrupted: null, stopQueued: false, finishQueued: false, error: null, conn: {}, positions: [], accepted: null, synthesis: null, down: {},
-    budgetStop: null, exported: null, exportError: null, replayed: false, connected: null, chairmanFallback: null, transcriptWarning: null, unattended: false, research: null,
+    verdictChoices: null, choicesError: false, retryTimeout: null, chairmanProgress: null, budgetStop: null, exported: null, exportError: null, replayed: false, connected: null, chairmanFallback: null, transcriptWarning: null, unattended: false, research: null,
     actionPending: null, actionError: null, holdPending: false, timedOut: {}, synthChoice: null, stopContext: null, reviewDeadline: null }); // hash routing reuses S: nothing from the last board
   if (clearDrafts || !S.questionDrafts) S.questionDrafts = {};
   cardMotion.clear(); // a fold still rolling up belongs to the board that is gone
@@ -1360,6 +1398,7 @@ function resetBoard({ clearDrafts = false } = {}) {
 
 function handle(e) {
   if (!e.replayed && !e.failed && !e.skipped && ['reply', 'verdict'].includes(e.type)) replyReveals.set(replyKey(e), performance.now());
+  notifyReview(e);
   switch (e.type) {
     case 'started': resetBoard(); S.seats = e.seats; S.fieldNotes = e.fieldNotes; S.unattended = !!e.options?.unattended; S.configuredChairman = e.chairman || null; S.reviewDeadline = e.deadlineAt; S.status = 'running'; S.startedAt = Date.now(); $('board-title').textContent = e.fieldNotes.decision; document.title = `${e.fieldNotes.decision} · Roundtable`; $('board-empty').hidden = false; break;
     case 'resumed': S.status = 'running'; S.interrupted = null; S.reviewDeadline = e.deadlineAt; S.startedAt = Date.now(); S.pending.clear(); break;
@@ -1389,11 +1428,14 @@ function handle(e) {
     case 'pool-down': S.down[e.key] = e; break;
     case 'budget': S.budgetStop = e; break;
     case 'stopped': S.stopReason = e.reason; S.stopContext = e.context || S.stopContext; S.gate = null; S.deadline = null; S.pending.clear(); S.status = 'verdict'; break;
-    case 'chairman-start': S.chairman = e.seat; S.finishQueued = false; break;
+    case 'chairman-progress': S.chairmanProgress = e.progress; break;
+    case 'chairman-start': S.chairmanProgress = null; S.chairman = e.seat; S.finishQueued = false; break;
     case 'chairman-fallback': S.chairmanFallback = e; break;
     case 'attempt': S.rows.push(e); break;
     case 'verdict': S.rows.push(e); S.verdict = e; break;
-    case 'done': S.status = 'done'; S.gate = null; S.deadline = null; S.pending.clear(); S.stopReason = e.reason || S.stopReason; S.replayed = !!e.replayed; S.synthesis = e.synthesis || (S.verdict ? (S.verdict.skipped ? 'skipped' : S.verdict.failed ? 'failed' : 'done') : 'missing'); break;
+    case 'done': S.status = 'done'; S.gate = null; S.deadline = null; S.pending.clear(); S.stopReason = e.reason || S.stopReason; S.replayed = !!e.replayed; S.synthesis = e.synthesis || (S.verdict ? (S.verdict.skipped ? 'skipped' : S.verdict.failed ? 'failed' : 'done') : 'missing');
+      if (S.synthesis !== 'done' && hasUsableRound(S.rounds, S.seats.length)) void loadVerdictChoices();
+      break;
     case 'synthesize': S.status = 'verdict'; S.verdict = null; S.stopQueued = false; S.finishQueued = false; break;
     case 'accepted': S.accepted = e; break;
     case 'exported': S.exported = e; S.exportError = null; break;
@@ -1433,11 +1475,11 @@ function card(r, position = null, provisional = false) {
   else if (!r.valid) flags.push('<span class="status warn">off contract</span>');
   let body;
   if (r.failed) {
-    const line = cancelled === 'human' ? 'Cancelled when you pressed Stop. Earlier replies are kept; this seat did not finish this round.'
+    const timing = deadlineExplanation(cancelled || r.errorKind, r.progress);
+    const line = timing || (cancelled === 'human' ? 'Cancelled when you pressed Stop. Earlier replies are kept; this seat did not finish this round.'
       : cancelled === 'finish' ? 'Discussion ended for the verdict. Earlier replies are kept; this seat did not finish this round.'
-      : cancelled === 'wall-clock' ? 'Cancelled because the review time limit expired. Earlier replies are kept.'
       : (r.errorKind === 'policy' ? r.errors?.[0] || 'This seat is stopped by the provider tool policy.' : r.skipped ? `Skipped: ${VENDOR_LABEL[seat.vendor] || seat.vendor} is out for this debate.` :
-        (r.errorKind === 'budget' && r.errors?.[0] ? r.errors[0] : ERROR_LINE[r.errorKind] || 'The provider call failed. Check the details and save the error log.')) + errorReference(r.diagnostic);
+        (r.errorKind === 'budget' && r.errors?.[0] ? r.errors[0] : ERROR_LINE[r.errorKind] || 'The provider call failed. Check the details and save the error log.')) + errorReference(r.diagnostic));
     body = `<p class="fail-line ${cancelled ? 'muted' : 'danger'}">${esc(line)}${r.resetsAt ? ` Resets ${esc(new Date(r.resetsAt).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }))}.` : ''}</p>${foldable(`<details class="fail-detail"><summary>Details</summary><pre>${esc(callDetails(r.errors, r.progress) + (cancelled ? errorReference(r.diagnostic) : ''))}</pre></details>`)}`;
   }
   else if (r.parsed.pass) body = '<span class="muted">Nothing new to add.</span>';
@@ -1609,7 +1651,12 @@ function renderVerdict() {
   if (!v) return;
   if (v.skipped) { $('verdict-body').innerHTML = `<p class="wide">${esc(v.text)}</p><div class="verdict-meta">${S.rounds.length} rounds · stopped: ${esc(S.stopReason)} · debates/${esc(S.slug)}/</div>`; return; }
   // A malformed or failed reply stays diagnostic; it cannot be copied as a completed result.
-  if (v.failed) { $('verdict-body').innerHTML = `<p class="wide danger">${esc(ERROR_LINE[v.errorKind] || 'The chairman could not write a verdict. Check the details and save the error log.')} After resolving the problem, write the verdict again from the bar below.${esc(errorReference(v.diagnostic))}</p><details class="wide"><summary>Details</summary><pre>${esc(callDetails(v.errors || [v.text], v.progress))}</pre></details>`; return; }
+  if (v.failed) {
+    const explanation = deadlineExplanation(v.errorKind === 'killed' ? v.cancelReason : v.errorKind, v.progress)
+      || ERROR_LINE[v.errorKind] || 'The chairman could not write a verdict. Check the details and save the error log.';
+    $('verdict-body').innerHTML = `<p class="wide danger">${esc(explanation)} Check the chairman choices below to retry from the saved replies.${esc(errorReference(v.diagnostic))}</p><details class="wide"><summary>Details</summary><pre>${esc(callDetails(v.errors || [v.text], v.progress))}</pre></details>`;
+    return;
+  }
   const view = verdictView(v.text, S.fieldNotes?.options);
   const section = (title, items, cls = '') => items.length
     ? `<section class="section ${cls}"><h3 class="label">${esc(title)}</h3>${items.length === 1 ? `<p>${esc(items[0])}</p>` : `<ul>${items.map((item) => `<li>${esc(item)}</li>`).join('')}</ul>`}</section>` : '';
@@ -1686,29 +1733,31 @@ function renderGate() {
   if (!g) {
     // a verdict skipped, failed or never written: write it, with this chairman or another vendor
     // (the first one out of quota or logged out is not offered first)
-    const chairDown = S.verdict?.seat && seatDown(S.verdict.seat);
-    // the CLI vendors by name; an endpoint only as a seat already at this table (its URL, key
-    // variable and model are the seat's), since the endpoint vendor alone names no server
-    const pickable = Object.keys(VENDOR_LABEL).filter((v) => !isApi(v) && !isAcp(v) && !Object.values(S.down).some((x) => x.vendor === v && !x.account && !x.group));
-    const apiSeats = S.seats.filter((s) => (s.endpoint || isAcp(s.vendor) && s.account) && !seatDown(s)).map((s) => ({ value: `seat:${s.id}`, label: `${s.label} (${s.model || s.account})` }));
-    const savedChair = S.configuredChairman || S.chairman;
-    if (isAcp(savedChair?.vendor) && savedChair.account && !seatDown(savedChair)) apiSeats.unshift({ value: 'chair:acp', label: `ACP ${savedChair.account} (chairman)` });
-    const first = chairDown || ['quota', 'auth', 'missing'].includes(S.verdict?.errorKind)
-      ? (isAcp(savedChair?.vendor) ? apiSeats[0]?.value : null) || pickable.find((v) => v !== S.verdict?.seat?.vendor) || pickable[0]
-      : isAcp(savedChair?.vendor) ? 'chair:acp' : (savedChair?.vendor || pickable[0]);
-    const synth = S.status === 'done' && S.synthesis && S.synthesis !== 'done' && canFinish
-      ? ` <span class="synth">Write the verdict with <select id="synth-chair" aria-label="Chairman for the verdict">${pickable.map((v) => `<option value="${v}" ${v === first ? 'selected' : ''}>${esc(VENDOR_LABEL[v])} · direct CLI${v === savedChair?.vendor ? esc([savedChair.model, savedChair.effort, savedChair.account].filter(Boolean).map((s) => ` · ${s}`).join('')) : ''}</option>`).join('')}${apiSeats.map((o) => `<option value="${esc(o.value)}" ${o.value === first ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}</select> <button class="btn btn-small" id="synthesize" type="button" ${S.actionPending ? 'disabled' : ''}>${S.actionPending === 'synthesize' ? 'Starting…' : 'Write'}</button></span>` : '';
+    let synth = '';
+    if (S.status === 'done' && S.synthesis && S.synthesis !== 'done' && canFinish) {
+      if (S.choicesError) synth = ' <button class="btn btn-small" id="reload-choices" type="button">Reload chairman choices</button>';
+      else if (!S.verdictChoices) synth = ' Checking chairman choices…';
+      else {
+        const choices = S.verdictChoices;
+        const options = choices.map((choice) => {
+          const label = [choice.account || VENDOR_LABEL[choice.vendor], choice.model, choice.effort, choice.reason].filter(Boolean).join(' · ');
+          return `<option value="${esc(choice.id)}" ${choice.available ? '' : 'disabled'}>${esc(label)}</option>`;
+        }).join('');
+        const available = choices.some(c => c.available);
+        synth = ` <span class="synth"><label>Chairman <select id="synth-chair">${options}</select></label> <label>Verdict limit (s) <input id="synth-time" type="number" min="30" max="1800" value="${esc(S.retryTimeout)}"></label> <button class="btn btn-small" id="synthesize" type="button" ${!available || S.actionPending ? 'disabled' : ''}>Write verdict</button></span>`;
+      }
+    }
     const focused = st.contains(document.activeElement) ? document.activeElement.id : null;
     st.innerHTML = link + (S.status === 'done' ? `<span class="status ${S.synthesis === 'done' ? 'ok' : 'warn'}">${S.synthesis === 'done' ? 'Review finished' : S.stopReason === 'human' ? 'Review stopped' : 'Review ended without a verdict'}</span> ${esc(stopExplanation(S.stopReason, S.stopContext))}${synth} Record saved locally.${S.exported ? ' Decision record exported.' : ''}${S.exportError ? ` <span class="danger">Export failed: ${esc(S.exportError)}</span>` : ''}${S.replayed ? ' <span class="muted">saved review</span>' : ''}`
       : interrupted ? `<span class="status warn">interrupted</span> ${S.interrupted?.round ? `after round ${S.interrupted.round - 1}` : 'before round 0 finished'}${S.interrupted?.partialRound != null ? `, round ${S.interrupted.partialRound} will be re-run` : ''}. Add a note or resume.`
       : S.status === 'idle' ? '<span class="status warn">loading</span> waiting for the transcript'
       : S.stopQueued ? '<span class="status warn">Stopping review</span> Cancelling calls and saving their status. No further calls will start.'
-      : S.status === 'verdict' ? '<span class="status warn">Discussion finished</span> The chairman is writing the verdict. Stop cancels this call too.'
+      : S.status === 'verdict' ? '<span class="status warn">Discussion finished</span> The chairman is writing the verdict. ' + esc(progressText(S.chairmanProgress))
       : S.finishQueued ? '<span class="status warn">Finishing discussion</span> Cancelling unfinished seat calls, then writing the verdict from collected replies.'
       : S.status === 'error' ? `<span class="status danger">error</span> ${esc(S.error)}`
       : `<span class="status warn">round ${S.rounds.length - 1} in flight</span> ${S.pending.size} seat${S.pending.size === 1 ? '' : 's'} still thinking`);
     const select = $('synth-chair');
-    if (select && S.synthChoice && [...select.options].some((o) => o.value === S.synthChoice)) select.value = S.synthChoice;
+    if (select && S.synthChoice && [...select.options].some((o) => o.value === S.synthChoice && !o.disabled)) select.value = S.synthChoice;
     if (focused) $(focused)?.focus({ preventScroll: true });
     return;
   }
@@ -1808,7 +1857,14 @@ function budgetLine() {
 // Above the board: a login that is out for this debate (quota, login, missing CLI), or one limit
 // group of it (agy), and a lost connection to the server. Each says what happened and what next.
 function renderBanners() {
-  const items = Object.values(S.down).map((x) => `<div class="banner danger"><span class="status danger">${esc(VENDOR_LABEL[x.vendor] || x.vendor)}${x.account ? ` (${esc(x.account)})` : ''}${x.group ? ` · ${esc(x.group)}` : ''} out</span> ${esc(x.message)} ${x.group ? 'Seats on these models are' : 'Its seats are'} skipped for the rest of this debate${S.verdict || S.status === 'done' ? '' : '; continue without them or stop'}.</div>`);
+  const logins = Object.values(S.down).map(loginAlert).filter(Boolean);
+  const alert = $('login-alert');
+  const signature = JSON.stringify(logins);
+  if (alert.dataset.logins !== signature) {
+    alert.dataset.logins = signature;
+    alert.innerHTML = logins.map((login) => `<div class="banner danger"><strong>Login required for ${esc(login.profile)}.</strong> Open a terminal and run <code>${esc(login.action)}</code>. Check with <code>${esc(login.check)}</code>. This profile sits out the rest of this discussion.</div>`).join('');
+  }
+  const items = Object.values(S.down).filter((x) => !loginAlert(x)).map((x) => `<div class="banner danger"><span class="status danger">${esc(VENDOR_LABEL[x.vendor] || x.vendor)}${x.account ? ` (${esc(x.account)})` : ''}${x.group ? ` · ${esc(x.group)}` : ''} out</span> ${esc(x.message)} ${x.group ? 'Seats on these models are' : 'Its seats are'} skipped for the rest of this debate${S.verdict || S.status === 'done' ? '' : '; continue without them or stop'}.</div>`);
   items.unshift(...S.initialNotes.map((note) => `<div class="human-note"><b>${noteLabel(note)} before round 0</b>${esc(noteRecord(note).text)}</div>`));
   const unknown = rollup(S.rows).unknownAttempts;
   if (unknown) items.push(`<div class="banner warn usage-warning"><span class="status warn">usage unknown</span> ${unknown} call${unknown === 1 ? ' did' : 's did'} not report usable token counts. Totals include reported figures only.</div>`);
@@ -1825,14 +1881,14 @@ function renderResearch() {
   if (!r) { stopScan(); $('research-body').textContent = ''; return; }
   // While the searcher works, the panel shows its eye reading results, like the chairman's quill.
   if (r.status === 'running') {
-    const note = `The searcher is collecting sources: at most ${r.maxSearches} reported search operations, ${Math.round(r.timeoutMs / 1000)} seconds.`;
+    const note = `Research allows ${r.maxSearches} searches in ${Math.round(r.timeoutMs / 1000)} seconds. ${progressText(r.progress)}`;
     if (!$('research-body').querySelector('.scan')) $('research-body').innerHTML = `${scanMarkup()}<p class="hint scan-note"></p>`;
     $('research-body').querySelector('.scan-note').textContent = note;
     startScan($('research-body').querySelector('.scan'));
     return;
   }
   stopScan();
-  if (r.status !== 'done') { $('research-body').textContent = r.error || 'Research was interrupted. It will not rerun automatically.'; return; }
+  if (r.status !== 'done') { $('research-body').textContent = [r.error || 'Research was interrupted.', researchTimeoutHint(r.progress, r.cancelReason || r.errorKind), progressText(r.progress)].filter(Boolean).join(' '); return; }
   $('research-body').innerHTML = `<p class="hint">${r.searches} reported search operation${r.searches === 1 ? '' : 's'} · gathered ${esc(r.gatheredAt)}. Every seat and the chairman receive this same saved bundle. ${esc(verificationNote(r))}</p>`
     + (r.sources || []).map((s) => `<details><summary>${esc(s.id)} · ${esc(s.title)}</summary><p><a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer">${esc(s.url)}</a></p><p>${esc(s.excerpt)}</p><p class="hint">Published: ${esc(s.publishedAt || 'not reported')}</p></details>`).join('');
 }
@@ -1975,16 +2031,15 @@ document.addEventListener('click', async (ev) => {
 // A verdict skipped (budget, wall clock), failed or never written: run the chairman alone.
 $('gate-status').addEventListener('click', async (ev) => {
   if (ev.target.id === 'extend-window') { await hold(); $('extend-window')?.focus({ preventScroll: true }); return; }
+  if (ev.target.id === 'reload-choices') { await loadVerdictChoices(); return; }
   if (ev.target.id !== 'synthesize') return;
   const revision = viewRevision;
-  const pick = $('synth-chair').value;
-  const seat = pick.startsWith('seat:') && S.seats.find((s) => s.id === pick.slice(5));
-  const savedChair = S.configuredChairman || S.chairman;
-  const chosen = seat || (pick === 'chair:acp' || pick === savedChair?.vendor ? savedChair : { vendor: pick });
-  const chairman = Object.fromEntries(['vendor', 'endpoint', 'keyEnv', 'model', 'effort', 'account'].filter((key) => chosen[key] != null).map((key) => [key, chosen[key]]));
-  await boardAction('synthesize', { chairman: { ...chairman, ...directTransport(chairman.vendor) } });
+  const time = $('synth-time');
+  if (!time.value || !time.reportValidity()) return;
+  await boardAction('synthesize', { choice: $('synth-chair').value, chairmanTimeoutMs: Number(time.value) * 1000 });
   if (revision === viewRevision) $('synthesize')?.focus({ preventScroll: true });
 });
+$('gate-status').addEventListener('input', (ev) => { if (ev.target.id === 'synth-time') S.retryTimeout = ev.target.value; });
 $('gate-status').addEventListener('change', (ev) => { if (ev.target.id === 'synth-chair') S.synthChoice = ev.target.value; });
 
 // The human's decision: the recommended option preselected, any option or none allowed.

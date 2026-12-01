@@ -38,18 +38,17 @@ export function filterReply(mood, text) {
   }
   return parts.join('') + body.slice(from);
 }
-// The cheapest model each CLI offers (adapters/models.js marks claude's and codex's lightest).
-// agy: Flash-low over gpt-oss-120b-medium, measured on a hidden-mood prompt: the same input,
-// but gpt-oss wrote 1.7k-4k output tokens to Flash-low's ~190, and took two to four times longer.
-export const LIGHTEST = { claude: MODELS.claude.find((m) => m.note === 'lightest').id, codex: MODELS.codex.find((m) => m.note === 'lightest').id, agy: 'gemini-3.8-flash-low' };
-// agy's list depends on the account (`agy models`): a Flash-Lite model, where offered, is lighter
-// than Flash, and a family's "-low" level is its lightest. LIGHTEST.agy when the list has neither.
+// Antigravity's current fast family is Hydrogen. Use the account catalogue whenever available.
+export const LIGHTEST = { claude: MODELS.claude.find((m) => m.note === 'lightest').id, codex: MODELS.codex.find((m) => m.note === 'lightest').id, agy: 'gemini-4-hydrogen-low' };
 export function lightestModel(vendor, models = []) {
   if (vendor === 'codex' && models.length) return models.find((m) => m.note === 'lightest')?.id;
   if (vendor !== 'agy') return LIGHTEST[vendor];
-  const rank = (id) => (/flash-lite/.test(id) ? 0 : 3) + (/-low$/.test(id) ? 0 : /-medium$/.test(id) ? 1 : 2);
-  const ids = models.map((m) => m?.id || m).filter((id) => /^gemini-.*flash/.test(String(id)));
-  return ids.sort((a, b) => rank(a) - rank(b))[0] || (models.length ? undefined : LIGHTEST.agy);
+  if (!models.length) return LIGHTEST.agy;
+  const ids = models.map((model) => model?.id || model).filter((id) => typeof id === 'string');
+  for (const family of [/^gemini-.*flash-lite\b/, /^gemini-4-hydrogen\b/, /^gemini-.*flash\b/]) {
+    const choices = ids.filter(id => family.test(id));
+    if (choices.length) return choices.find(id => id.endsWith('-low')) || choices.find(id => id.endsWith('-medium')) || choices[0];
+  }
 }
 
 const STARTER_LENSES = ['risk and failure modes', 'cost and effort', 'evidence and assumptions',
@@ -123,6 +122,19 @@ export function agentLinkProfile(raw) {
   return name;
 }
 
+export function unavailablePool(down, seat, groupFor) {
+  const key = seat.vendor + '@' + (seat.account || '');
+  const group = groupFor?.(seat);
+  return down?.[key] || (group && down?.[key + '#' + group]) || null;
+}
+
+export function loginAlert(pool) {
+  if (pool?.kind !== 'auth' || pool.vendor !== 'acp') return null;
+  let profile;
+  try { profile = agentLinkProfile(pool.account); } catch { return null; }
+  return { kind: 'login-required', profile, action: 'agentlink login ' + profile, check: 'agentlink status ' + profile };
+}
+
 // Provider shortcuts use AgentLink's conventional profile names. Custom profiles are always
 // selectable by their exact name, including multiple accounts for the same provider.
 export const PROFILE_PROVIDERS = { codex: 'codex', claude: 'claude', agy: 'antigravity' };
@@ -178,7 +190,7 @@ export function routeReviewProfiles(raw, profiles) {
       || (options.research && (options.research.vendor || 'codex') === vendor);
     if (direct && [...names].every((name) => Object.hasOwn(budget, 'acp@' + name))) continue;
     if (direct || names.size !== 1) {
-      throw new Error(`Budget for ${vendor} covers different connections. Set separate caps using acp@PROFILE for each AgentLink profile.`);
+      throw new Error(`Budget for ${vendor} covers different connections. Set separate caps using ${[...(direct ? [vendor] : []), ...Array.from(names, (name) => 'acp@' + name)].join(', ')}.`);
     }
     const key = 'acp@' + [...names][0];
     if (Object.hasOwn(budget, key)) throw new Error(`Duplicate budget for ${key}.`);
@@ -310,7 +322,7 @@ function validateAgyModel(vendor, model, models, label) {
   if (offered.some((m) => (m.id || m) === id)) return;
   const level = effortSuffix.exec(id);
   if (offered.length || (level && effortSuffix.test(id.slice(0, level.index)))) {
-    throw new Error(`${label}: Antigravity model "${id}" is unavailable. Choose a model and one effort level from the picker.`);
+    throw new Error(`${label}: Antigravity model "${id}" is unavailable. Choose a direct CLI model${offered.length ? ' from ' + offered.map((m) => m.id || m).slice(0, 30).join(', ') : ' from the picker'} with one effort level.`);
   }
 }
 

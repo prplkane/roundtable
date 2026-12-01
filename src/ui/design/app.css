@@ -617,6 +617,8 @@ a.btn { display: inline-flex; align-items: center; text-decoration: none; }
 .fail-detail summary { font: var(--text-xs) var(--font-mono); color: var(--color-text-muted); cursor: pointer; }
 .led-down { color: var(--color-danger); opacity: 1; }
 .synth { display: inline-flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; max-width: 100%; }
+.synth label { max-width: 100%; }
+.synth input { width: 6em; }
 .synth select { width: auto; max-width: 100%; min-width: 0; padding: 2px var(--space-1); font-size: var(--text-sm); }
 
 /* the model picker reads as the model line under the vendor */
